@@ -307,3 +307,13 @@ test('headers the format description says to reject are rejected', { skip }, () 
   assert.equal(rsid.status, 3);
   assert.match(rsid.notes[0], /header rejected/);
 });
+
+test('the text canvas sends what changed, row by row', { skip }, () => {
+  const exe = path.join(dir, 'canvas');
+  const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
+    path.join(import.meta.dirname, 'canvas_test.cpp'), path.join(HOST_DIR, 'SidCanvas.cpp')], { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const ran = spawnSync(exe, { encoding: 'utf8' });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^PASS: canvas/);
+});
