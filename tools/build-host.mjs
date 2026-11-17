@@ -9,10 +9,11 @@
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { coreRoot } from './lib/core.mjs';
+import { coreRoot, warnUnlessPinned } from './lib/core.mjs';
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const core = coreRoot();
+warnUnlessPinned(core, repo);
 const run = spawnSync(process.execPath, [
   path.join(core, 'tools', 'build-firmware.mjs'),
   '--target', 'tr-plus',
