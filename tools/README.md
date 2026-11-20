@@ -83,7 +83,7 @@ its vectors), and a short prologue in the driver page waits for the bottom borde
 and sets the CIAs and the VIC up as the emulator does. With the screen off the VIC takes no badlines, so the
 spacing of the writes can match the emulator's cycle for cycle; with it on, every
 write the VIC delays shows how far. The capture runs for 60 seconds or until its
-buffer is full (46,940 writes: a minute of most tunes, 16 seconds of a 4x CIA
+buffer is full (45,932 writes: a minute of most tunes, 16 seconds of a 4x CIA
 player), writes `<tune>.s<song>.<pal|ntsc>.cap` (`.on.cap` for a screen-on one)
 beside the `.sid` on the SD card, and resets the C64 back to the SIDHost screen,
 which shows the file's name. A tune that loads below `$0400` or under the I/O area

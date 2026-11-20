@@ -13,9 +13,19 @@
 //
 // A write that finds BA low waits for the next cycle, and the writes after it move with it,
 // as the 6510 would have stalled. Nothing in the shared DMA engine changes.
+//
+// The screen goes over the same bus, on the cycles the SID writes leave free: thread mode
+// hands over the canvas's spans (show), and the snoop writes them only while the beam is in
+// the top or bottom border, so no row changes while it is drawn. An update that one window
+// does not finish (a full redraw handed over late in one) is finished in the next, so for a
+// frame part of it shows; the status lines fit in one with room to spare. Each hold reads
+// $D011/$D012 on its first free cycles to place the beam; between holds the position follows
+// from the line period. When bytes are waiting, the window is open and no call is due soon,
+// the snoop takes a short hold for the screen alone.
 
 #pragma once
 #include "SidCalls.h"
+#include "SidCanvas.h"
 
 namespace SidPlayer
 {
@@ -35,7 +45,9 @@ namespace SidPlayer
    static uint32_t ArmPerCycleQ16;          // ARM cycles per emulated cycle, 16.16
    static uint32_t LeadArm, ChainArm;
    static volatile bool Holding;            // the snoop asked for the hold the bus is in or going into
-   static volatile bool HoldOff;            // ask for no hold: a thread-mode transfer, a pause or a stop
+   static volatile bool HoldOff;            // ask for no hold: a thread-mode transfer or a stop
+   static volatile bool CallsOff;           // no calls, the screen still goes out: a pause
+   static bool HoldIsCall;                  // the hold asked for is for a call, not only the screen
    // The chips the tune writes: SID 1 at $D400 (and its mirrors up to $D7FF), and the header's second
    // and third, 0 when absent. LastVolume is each one's $18 register as last written, which a pause
    // turns down and resume puts back.
@@ -51,6 +63,32 @@ namespace SidPlayer
    // this is worked out once per call (aim) and the cycles in between only compare the clock.
    static volatile bool HaveNext;
    static volatile uint32_t NextDue;
+
+   // The screen. A hold for the screen alone lasts at most DispHoldCycles, so the emulator gets
+   // the CPU back between them, and starts only if no call is due within it and two leads.
+   static constexpr uint32_t DispHoldCycles = 400;
+   // The lines the beam is outside the text on, inclusive and wrapping through line 0: the text
+   // is lines 51-250 (25 rows from YSCROLL 3, as the KERNAL leaves $D011). One line of margin
+   // below, three above, for a beam placed up to a line late by a read late in its line.
+   static constexpr uint16_t WinFirstLine = 252, WinLastLine = 47;
+   static const SidSpan *DispSpans;
+   static volatile uint16_t DispCount, DispIndex, DispOffset;
+   static volatile bool DispPending;        // bytes of the last show() are still to go
+   static uint32_t ArmPerLine, ArmPerFrame, DispHoldArm;
+   static uint16_t LinesPerFrame;
+   static volatile bool RasterKnown;
+   static volatile uint32_t WinOpenArm, WinCloseArm;   // the current or next window, when RasterKnown
+   static uint8_t SampleStep, SampleHi, SampleLo;      // the read of $D011, $D012, $D011 this hold
+   static uint32_t SampleArm;
+   static volatile uint32_t DispBytes, DispHolds, RasterReads;
+
+   // Until WakeArm, the snoop only compares the clock: the full decision on every cycle cost the
+   // emulator measurably on the bench. WakeArm is the first time a hold could be wanted
+   // on what the snoop knew when it set it, so whatever brings a hold sooner (a call aimed, a
+   // show, a resume, a new raster) sets it to the present. With nothing to wait for it is
+   // IdleWakeArm away, which keeps the window extrapolated well inside the 2^31 the clock compares.
+   static volatile uint32_t WakeArm;
+   static uint32_t IdleWakeArm;
 
    // Points at the next call to play, passing over frames that are done (or empty) and
    // counting them; leaves HaveNext false when the ring is empty. Interrupt context, or
@@ -74,13 +112,119 @@ namespace SidPlayer
       HaveNext = false;
    }
 
+   // The window the beam at `line`, read at `at`, is in or comes to next.
+   static inline void setRaster(uint16_t line, uint32_t at)
+   {
+      const uint16_t lpf = LinesPerFrame, len = lpf - WinFirstLine + WinLastLine + 1;
+      if (line >= lpf) return;
+      if (line >= WinFirstLine || line <= WinLastLine)
+      {
+         WinCloseArm = at + (uint32_t)((WinLastLine + 1 + lpf - line) % lpf) * ArmPerLine;
+         WinOpenArm = WinCloseArm - len * ArmPerLine;
+      }
+      else
+      {
+         WinOpenArm = at + (uint32_t)(WinFirstLine - line) * ArmPerLine;
+         WinCloseArm = WinOpenArm + len * ArmPerLine;
+      }
+      RasterKnown = true;
+   }
+
+   static inline bool inWindow(uint32_t at)
+   {
+      return RasterKnown && (int32_t)(at - WinOpenArm) >= 0 && (int32_t)(at - WinCloseArm) < 0;
+   }
+
+   // A held bus cycle no SID write wants, StartCycCnt set at its phi2 falling: the next read
+   // that places the beam, or the next screen byte if the beam is outside the text.
+   static inline void freeCycle()
+   {
+      if (SampleStep < 3)
+      {
+         uint8_t v;
+         DMA_RnW = DMA_READ;
+         DMA_StartAddr = SampleStep == 1 ? 0xD012 : 0xD011;
+         const bool ok = DMAByte(&v);
+         DMA_RnW = DMA_WRITE;
+         if (!ok) return;
+         if (SampleStep == 0) SampleHi = v;
+         else if (SampleStep == 1) { SampleLo = v; SampleArm = StartCycCnt; }
+         else if ((v ^ SampleHi) & 0x80) { SampleStep = 0; return; }   // line 255 became 256 between the reads
+         else { setRaster((uint16_t)((SampleHi & 0x80) << 1 | SampleLo), SampleArm); RasterReads = RasterReads + 1; }
+         SampleStep++;
+         return;
+      }
+      if (!DispPending || !inWindow(StartCycCnt)) return;
+      const SidSpan &s = DispSpans[DispIndex];
+      uint8_t v = s.data[DispOffset];
+      DMA_StartAddr = s.addr + DispOffset;
+      if (!DMAByte(&v)) return;
+      DispBytes = DispBytes + 1;
+      if (++DispOffset == s.len)
+      {
+         DispOffset = 0;
+         if (++DispIndex == DispCount) DispPending = false;
+      }
+   }
+
+   // A hold for the screen alone: it places the beam, then writes while the window is open,
+   // for at most DispHoldCycles.
+   static inline void runDisplay()
+   {
+      while (!GP6_Phi2(ReadGPIO6));
+      for (uint32_t cycle = 0; cycle < DispHoldCycles; cycle++)
+      {
+         while (GP6_Phi2(ReadGPIO6));   // phi2 falling
+         StartCycCnt = ARM_DWT_CYCCNT;
+         if (SampleStep >= 3 && (!DispPending || !inWindow(StartCycCnt))) break;
+         freeCycle();
+         while (!GP6_Phi2(ReadGPIO6));
+      }
+      DispHolds = DispHolds + 1;
+   }
+
+   static inline void wakeBy(uint32_t &wake, uint32_t at)
+   {
+      if ((int32_t)(at - wake) < 0) wake = at;
+   }
+
+   // Whether to ask for a hold at `now`, and for what (HoldIsCall); if not, when to ask again.
+   static inline bool wantHold(uint32_t now)
+   {
+      const bool calls = HaveNext && !CallsOff;
+      const uint32_t callAt = NextDue - LeadArm;
+      if (calls && (int32_t)(now - callAt) >= 0) { HoldIsCall = true; return true; }
+      uint32_t wake = calls ? callAt : now + IdleWakeArm;
+      if (DispPending)
+      {
+         // A screen hold must end before the call's own lead begins, with a lead to spare.
+         const bool room = !calls || (int32_t)(NextDue - now) > (int32_t)(DispHoldArm + 2 * LeadArm);
+         if (!RasterKnown || (inWindow(now) && (int32_t)(WinCloseArm - now) > (int32_t)DispHoldArm))
+         {
+            if (room) { HoldIsCall = false; return true; }
+         }
+         else if ((int32_t)(now - WinOpenArm) < 0) wakeBy(wake, WinOpenArm);
+         else wakeBy(wake, WinOpenArm + ArmPerFrame);   // too little of this window left
+      }
+      WakeArm = wake;
+      return false;
+   }
+
    static FASTRUN bool snoop(uint16_t, bool)
    {
-      if (!HaveNext) return false;
-      const uint32_t due = NextDue;
       if (!Holding)
       {
-         if (HoldOff || DMA_State != DMA_S_DisableReady || (int32_t)(ARM_DWT_CYCCNT + LeadArm - due) < 0) return false;
+         const uint32_t now = ARM_DWT_CYCCNT;
+         if ((int32_t)(now - WakeArm) < 0) return false;
+         if (RasterKnown && (int32_t)(now - WinCloseArm) >= 0)
+         {
+            const uint32_t step = ((now - WinCloseArm) / ArmPerFrame + 1) * ArmPerFrame;
+            WinOpenArm += step;
+            WinCloseArm += step;
+         }
+         // Not a wait for a time: checked again on every cycle until it clears.
+         if (HoldOff || DMA_State != DMA_S_DisableReady) return false;
+         if (!wantHold(now)) return false;
          DMA_State = DMA_S_StartAsynch;   // this interrupt's tail and the next ones assert /DMA
          Holding = true;
          return false;
@@ -90,6 +234,17 @@ namespace SidPlayer
       const uint32_t heldAt = ARM_DWT_CYCCNT;
       DMA_RnW = DMA_WRITE;
       DMA_FixC64Addr = DMA_ADDR_FIXED;
+      SampleStep = 0;
+      if (!HoldIsCall)
+      {
+         runDisplay();
+         while (GP6_Phi2(ReadGPIO6));
+         SetDMADeassert;
+         DMA_State = DMA_S_DisableReady;
+         WakeArm = ARM_DWT_CYCCNT;
+         Holding = false;
+         return true;
+      }
       // Runs calls while the bus is held. A call due sooner than LeadCycles after the last one
       // ends could not be held again in time, so it runs in this hold too, unless it would take
       // the hold past ChainCycles (the emulator needs the CPU back) or thread mode wants the bus.
@@ -112,27 +267,25 @@ namespace SidPlayer
             while (GP6_Phi2(ReadGPIO6));   // phi2 falling
             StartCycCnt = ARM_DWT_CYCCNT;
             if (!started) started = (int32_t)(StartCycCnt - callDue) >= 0;
-            if (started)
+            if (started && cycle >= w[next].offset + slip)
             {
-               if (cycle >= w[next].offset + slip)
+               uint8_t value = w[next].value;
+               DMA_StartAddr = w[next].addr;
+               if (DMAByte(&value))
                {
-                  uint8_t value = w[next].value;
-                  DMA_StartAddr = w[next].addr;
-                  if (DMAByte(&value))
+                  const uint16_t a = DMA_StartAddr;
+                  if ((a & 0x1F) == 0x18)
                   {
-                     const uint16_t a = DMA_StartAddr;
-                     if ((a & 0x1F) == 0x18)
-                     {
-                        if (ChipBase[1] && (a & 0xFFE0) == ChipBase[1]) LastVolume[1] = value;
-                        else if (ChipBase[2] && (a & 0xFFE0) == ChipBase[2]) LastVolume[2] = value;
-                        else if ((a & 0xFC00) == 0xD400) LastVolume[0] = value;   // $D418 or a mirror of it
-                     }
-                     next++;
+                     if (ChipBase[1] && (a & 0xFFE0) == ChipBase[1]) LastVolume[1] = value;
+                     else if (ChipBase[2] && (a & 0xFFE0) == ChipBase[2]) LastVolume[2] = value;
+                     else if ((a & 0xFC00) == 0xD400) LastVolume[0] = value;   // $D418 or a mirror of it
                   }
-                  else slip++;
+                  next++;
                }
-               cycle++;
+               else slip++;
             }
+            else freeCycle();
+            if (started) cycle++;
             while (!GP6_Phi2(ReadGPIO6));  // through phi2 rising, so each pass is one cycle
          }
          Calls = Calls + 1;
@@ -140,7 +293,7 @@ namespace SidPlayer
          BaWaits = BaWaits + slip;
          NextCall++;
          aim();
-         more = HaveNext && !HoldOff && (int32_t)(NextDue - ARM_DWT_CYCCNT) < (int32_t)LeadArm;
+         more = HaveNext && !HoldOff && !CallsOff && (int32_t)(NextDue - ARM_DWT_CYCCNT) < (int32_t)LeadArm;
          if (more)
          {
             const uint32_t span = Ring[Head].frame->calls[NextCall].span;
@@ -152,22 +305,34 @@ namespace SidPlayer
       while (GP6_Phi2(ReadGPIO6));
       SetDMADeassert;
       DMA_State = DMA_S_DisableReady;
+      WakeArm = ARM_DWT_CYCCNT;   // what the hold changed is decided on from the next cycle
       Holding = false;
       return true;
    }
 
    // clockHz: the emulated machine's clock, so a tune plays at its own rate on either machine.
-   // sid2, sid3: the header's extra chips (sidExtraAddr), 0 when absent.
-   static FLASHMEM void begin(uint32_t clockHz, uint16_t sid2, uint16_t sid3)
+   // sid2, sid3: the header's extra chips (sidExtraAddr), 0 when absent. realNtsc: the machine
+   // the bus belongs to, whose beam the screen follows.
+   static FLASHMEM void begin(uint32_t clockHz, uint16_t sid2, uint16_t sid3, bool realNtsc)
    {
       ChipBase[0] = 0xD400; ChipBase[1] = sid2; ChipBase[2] = sid3;
       LastVolume[0] = LastVolume[1] = LastVolume[2] = 0;
       ArmPerCycleQ16 = (uint32_t)(((uint64_t)F_CPU_ACTUAL << 16) / clockHz);
       LeadArm = (uint32_t)(((uint64_t)LeadCycles * ArmPerCycleQ16) >> 16);
       ChainArm = (uint32_t)(((uint64_t)ChainCycles * ArmPerCycleQ16) >> 16);
+      const uint32_t realHz = realNtsc ? 1022727 : 985248, perLine = realNtsc ? 65 : 63;
+      LinesPerFrame = realNtsc ? 263 : 312;
+      ArmPerLine = (uint32_t)((uint64_t)F_CPU_ACTUAL * perLine / realHz);
+      ArmPerFrame = ArmPerLine * LinesPerFrame;
+      DispHoldArm = (uint32_t)((uint64_t)F_CPU_ACTUAL * DispHoldCycles / realHz);
+      IdleWakeArm = F_CPU_ACTUAL / 4;
+      WakeArm = ARM_DWT_CYCCNT;
       Head = Count = 0;
       NextCall = 0;
-      HaveNext = Holding = HoldOff = false;
+      HaveNext = Holding = HoldOff = CallsOff = false;
+      DispPending = RasterKnown = false;
+      DispCount = DispIndex = DispOffset = 0;
+      DispBytes = DispHolds = RasterReads = 0;
       FramesDone = Calls = Writes = BaWaits = LateCalls = Chained = 0;
       MinSlackArm = INT32_MAX;
       fBusSnoop = snoop;
@@ -175,7 +340,7 @@ namespace SidPlayer
    }
 
    // Asks for no more holds and waits for a call that already has one to finish; false if it
-   // does not within waitmS. Stays held off until resume or begin.
+   // does not within waitmS. Stays held off until begin.
    static FLASHMEM bool holdOff(uint32_t waitmS)
    {
       HoldOff = true;
@@ -185,17 +350,44 @@ namespace SidPlayer
       return true;
    }
 
-   // Takes the snoop out once no call holds the bus, so no hold is left asserted.
+   // Stops the calls and waits for a hold already under way to finish, as holdOff, but the
+   // screen still goes out. Until resume or begin.
+   static FLASHMEM bool pause(uint32_t waitmS)
+   {
+      CallsOff = true;
+      const uint32_t began = millis();
+      while (Holding)
+         if (millis() - began >= waitmS) return false;
+      return true;
+   }
+
+   // Takes the snoop out once no hold is under way, so none is left asserted. A screen update
+   // still going is dropped: its spans were never all written, and show() starts the next.
    static FLASHMEM void end()
    {
       holdOff(100);
       HaveNext = false;
+      DispPending = false;
       Count = 0;
       fBusSnoop = nullptr;
       asm volatile("" ::: "memory");   // fBusSnoop is not volatile: keep both stores
    }
 
-   // Ends a holdOff with the queued calls moved later, so the next one is due leadArm from now
+   // Hands the snoop `n` spans to write; false while the last show() still has bytes to go.
+   // The spans and their bytes must stay as they are until DispPending is false.
+   static FLASHMEM bool show(const SidSpan *spans, uint16_t n)
+   {
+      if (DispPending) return false;
+      DispSpans = spans;
+      DispCount = n;
+      DispIndex = DispOffset = 0;
+      asm volatile("" ::: "memory");   // the spans are in place before the snoop may read them
+      DispPending = n > 0;
+      WakeArm = ARM_DWT_CYCCNT;
+      return true;
+   }
+
+   // Ends a pause with the queued calls moved later, so the next one is due leadArm from now
    // and the rest keep their spacing. Returns how far they moved (mod 2^32, as every time here
    // is), for the caller's own clock; 0 with an empty ring.
    static FLASHMEM uint32_t resume(uint32_t leadArm)
@@ -208,7 +400,8 @@ namespace SidPlayer
          NextDue = NextDue + moved;
          for (uint8_t i = 0; i < Count; i++) Ring[(Head + i) & 1].base += moved;
       }
-      HoldOff = false;
+      CallsOff = false;
+      WakeArm = ARM_DWT_CYCCNT;
       __enable_irq();
       return moved;
    }
@@ -222,18 +415,22 @@ namespace SidPlayer
       {
          Ring[(Head + Count) & 1] = Slot{frame, base};
          Count = Count + 1;
-         if (!HaveNext) aim();
+         if (!HaveNext)
+         {
+            aim();
+            WakeArm = ARM_DWT_CYCCNT;
+         }
       }
       __enable_irq();
       return room;
    }
 
    // Whether a hold is in progress, or the next queued call is due within arm cycles of now and
-   // the player is not held off (a paused player's next call is overdue, and waits anyway).
+   // the player is not held off or paused (a paused player's next call is overdue, and waits anyway).
    static FLASHMEM bool busySoon(uint32_t arm)
    {
       __disable_irq();
-      const bool soon = Holding || (!HoldOff && HaveNext && (int32_t)(NextDue - ARM_DWT_CYCCNT) < (int32_t)arm);
+      const bool soon = Holding || (!HoldOff && !CallsOff && HaveNext && (int32_t)(NextDue - ARM_DWT_CYCCNT) < (int32_t)arm);
       __enable_irq();
       return soon;
    }

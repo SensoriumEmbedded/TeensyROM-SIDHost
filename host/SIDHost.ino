@@ -74,7 +74,12 @@ enum : uint32_t {
    EmuColorAddr = EmuBasicAddr + 0x2000,    // 1 KB
    FileAddr     = EmuColorAddr + 0x400,     // the .sid file: header, load address, 64 KB of data
    FileMax      = 0x7C + 2 + 0x10000,
-   WritesAddr   = (FileAddr + FileMax + 31) & ~31u,
+   // The screen: the canvas's two planes, what was sent of each, and the stage the spans point
+   // into. Below CaptureAddr, so a capture leaves it alone.
+   CanvasAddr   = (FileAddr + FileMax + 31) & ~31u,
+   SpansAddr    = CanvasAddr + 6 * SidCanvas::Cells,
+   SpansMax     = 256,                      // per show(); a full redraw is 50, the rest wait a turn
+   WritesAddr   = (SpansAddr + SpansMax * sizeof(SidSpan) + 31) & ~31u,
    WritesMax    = 4096,                     // one frame's writes, before they are cut into calls
    SlotCallsMax  = 1024,                    // per frame slot; the HVSC corpus peaks at 258 calls and 419 writes a frame
    SlotWritesMax = WritesMax,
@@ -101,6 +106,7 @@ enum : uint32_t {
    DmaFailLimit    = 10,     // consecutive failed mailbox reads before giving up on the bus
    StartLeadmS     = 20,     // the first frame is due this long after both slots are full
    StatsmS         = 1000,
+   ShowmS          = 10,     // how often the canvas's changes are handed on; a 50 Hz frame is 20
    DmaGuarduS      = 300,    // a screen or mailbox transfer waits for a gap this long before the next call
    DmaGuardWaitmS  = 20,     // but not longer: a tune that writes all the time leaves none
    DmaIdleWaitmS   = 100,    // a call already holding the bus is over long before this
@@ -123,7 +129,10 @@ static uint64_t NextBaseQ16;      // ARM cycle at which the next queued frame's 
 static uint32_t EmuFrames, EmuMaxArm;
 static uint64_t EmuTotalArm;
 
-static uint32_t ResetReleasedmS, LastPollmS, LastStatsmS;
+static SidCanvas Canvas;
+static SidSpan *const Spans = (SidSpan *)SpansAddr;
+static uint16_t ShownCount;       // spans handed to the player by the last show(), 0 if none
+static uint32_t ResetReleasedmS, LastPollmS, LastStatsmS, LastShowmS;
 static bool StubReady;
 static char CaptureNote[41];      // what the last capture did, shown once the stub is back
 static uint8_t LastSeq, DmaFails;
@@ -176,24 +185,24 @@ static FLASHMEM uint32_t StubSilentDetail(uint8_t ready)
    return ExitStubSilent | (uint32_t)cra << 8 | (uint32_t)ready << 16 | reset << 24;
 }
 
-static FLASHMEM uint8_t ScreenCode(char c)
+// What changed on the canvas, to the C64. While a tune plays, the player writes it with the
+// beam outside the text; the spans it finished are recorded once it is done with them, and a
+// show it was stopped in is found again by the next diff. Otherwise the transfers are made here.
+static FLASHMEM void ShowCanvas()
 {
-   if (c >= 'a' && c <= 'z') return c - 'a' + 1;
-   if (c >= '@' && c <= ']') return c - '@';
-   if (c >= ' ' && c <= '?') return c;
-   if (c == '_') return 0x64;   // no underscore in the character set; the low line graphic is closest
-   return '?';
-}
-
-static FLASHMEM bool PutRow(uint8_t row, const char *text, uint8_t color)
-{
-   uint8_t cells[40];
-   uint8_t n = 0;
-   for (; n < 40 && text[n]; n++) cells[n] = ScreenCode(text[n]);
-   for (; n < 40; n++) cells[n] = ' ';
-   if (!C64Dma(DMA_WRITE, 0x0400 + row * 40, cells, 40, DMA_ADDR_INCREMENT)) return false;
-   memset(cells, color, 40);
-   return C64Dma(DMA_WRITE, 0xD800 + row * 40, cells, 40, DMA_ADDR_INCREMENT);
+   if (Playing)
+   {
+      if (SidPlayer::DispPending) return;
+      if (ShownCount && SidPlayer::DispIndex == ShownCount) Canvas.sent(Spans, ShownCount);
+      ShownCount = (uint16_t)Canvas.diff(Spans, SpansMax);
+      SidPlayer::show(Spans, ShownCount);
+      return;
+   }
+   ShownCount = 0;
+   const size_t n = Canvas.diff(Spans, SpansMax);
+   size_t done = 0;
+   while (done < n && C64Dma(DMA_WRITE, Spans[done].addr, (uint8_t *)Spans[done].data, Spans[done].len, DMA_ADDR_INCREMENT)) done++;
+   Canvas.sent(Spans, done);
 }
 
 // ------------------------------------------------------------- the tune
@@ -312,7 +321,7 @@ static FLASHMEM void ShowSong()
    char line[41];
    snprintf(line, sizeof line, "Song %u of %u, %s timed%s", CurrentSong + 1, Tune.songs,
             sidSpeedIsCia(Tune, CurrentSong) ? "CIA" : "raster", Paused ? "  - paused" : "");
-   PutRow(19, line, Paused ? 10 : 1);
+   Canvas.line(19, line, Paused ? 10 : 1);
 }
 
 static FLASHMEM bool StartPlayback(uint8_t song0)
@@ -325,7 +334,8 @@ static FLASHMEM bool StartPlayback(uint8_t song0)
    Frames.init(EmptySlot(0), EmptySlot(1), (SidWrite *)WritesAddr, WritesMax);
    FramesReleased = Underruns = Overflows = 0;
    EmuFrames = EmuTotalArm = EmuMaxArm = 0;
-   SidPlayer::begin(Machine.ntsc() ? NtscClockHz : PalClockHz, sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr));
+   SidPlayer::begin(Machine.ntsc() ? NtscClockHz : PalClockHz, sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr),
+                    TimingVidTODClks & rvtcNTSC);
    const SidFrame *first = EmulateFrame(), *second = EmulateFrame();
    NextBaseQ16 = (uint64_t)(ARM_DWT_CYCCNT + StartLeadmS * (F_CPU_ACTUAL / 1000)) << 16;
    QueueFrame(first);
@@ -348,7 +358,7 @@ static FLASHMEM void ChangeSong(int step)
 {
    if (!TuneLoaded || Tune.songs < 2) return;
    StopPlayback();
-   if (!StartPlayback((uint8_t)((CurrentSong + Tune.songs + step) % Tune.songs))) PutRow(14, "No free page for the driver", 10);
+   if (!StartPlayback((uint8_t)((CurrentSong + Tune.songs + step) % Tune.songs))) Canvas.line(14, "No free page for the driver", 10);
    ShowSong();
 }
 
@@ -365,13 +375,14 @@ static FLASHMEM void SetVolumes(bool mute)
 }
 
 // A pause stops the calls and turns the volume down, as a player on the C64 would; the queued
-// frames wait, and resume moves them to now so the tune carries on where it stopped.
+// frames wait, and resume moves them to now so the tune carries on where it stopped. The
+// screen still goes out.
 static FLASHMEM void TogglePause()
 {
    if (!Playing) return;
    if (!Paused)
    {
-      SidPlayer::holdOff(DmaIdleWaitmS);
+      SidPlayer::pause(DmaIdleWaitmS);
       Paused = true;
       SetVolumes(true);
    }
@@ -403,15 +414,18 @@ static FLASHMEM void ShowPlayStats()
    snprintf(line, sizeof line, "Frames %lu calls %lu late %lu lead %ld",
             (unsigned long)SidPlayer::FramesDone, (unsigned long)SidPlayer::Calls, (unsigned long)SidPlayer::LateCalls,
             (long)(slack == INT32_MAX ? 0 : slack / (int32_t)perCycle));
-   PutRow(14, line, 7);
+   Canvas.line(14, line, 7);
    snprintf(line, sizeof line, "Emu uS avg %lu max %lu  underruns %lu",
             (unsigned long)(EmuFrames ? (uint32_t)(EmuTotalArm / EmuFrames) / perUs : 0), (unsigned long)(EmuMaxArm / perUs),
             (unsigned long)Underruns);
-   PutRow(15, line, 7);
+   Canvas.line(15, line, 7);
    snprintf(line, sizeof line, "Writes %lu BA wait cycles %lu", (unsigned long)SidPlayer::Writes, (unsigned long)SidPlayer::BaWaits);
-   PutRow(16, line, 7);
+   Canvas.line(16, line, 7);
    snprintf(line, sizeof line, "Chained %lu  frames dropping writes %lu", (unsigned long)SidPlayer::Chained, (unsigned long)Overflows);
-   PutRow(17, line, Overflows ? 10 : 7);
+   Canvas.line(17, line, Overflows ? 10 : 7);
+   snprintf(line, sizeof line, "Screen bytes %lu holds %lu raster %lu", (unsigned long)SidPlayer::DispBytes,
+            (unsigned long)SidPlayer::DispHolds, (unsigned long)SidPlayer::RasterReads);
+   Canvas.line(18, line, 7);
 }
 
 // ------------------------------------------------------------- capture
@@ -447,13 +461,13 @@ static FLASHMEM void Capture(bool screenOn)
    const uint8_t song = CurrentSong;
    if (Tune.loadAddr < 0x0400 || (Tune.loadAddr <= 0xDFFF && Tune.loadEnd >= 0xD000))
    {
-      PutRow(21, "Capture: tune loads below $0400 or in I/O", 10);
+      Canvas.line(21, "Capture: tune loads below $0400 or in I/O", 10);
       return;
    }
    StopPlayback();
    const bool ntsc = TimingVidTODClks & rvtcNTSC;
    Machine.init(EmuMem(), ntsc);
-   if (!Machine.load(Tune)) { PutRow(21, "Capture: no free page for the driver", 10); StartPlayback(song); return; }
+   if (!Machine.load(Tune)) { Canvas.line(21, "Capture: no free page for the driver", 10); StartPlayback(song); return; }
    const uint16_t prologue = Machine.startNative(song, !screenOn);
    uint8_t *ram = (uint8_t *)EmuRamAddr;
    const uint16_t page = (uint16_t)(Machine.driverPage() << 8);
@@ -503,35 +517,36 @@ static FLASHMEM void Capture(bool screenOn)
 static FLASHMEM void DrawScreen()
 {
    char line[48], line2[48];
-   for (uint8_t row = 0; row < 25; row++) PutRow(row, "", 1);
-   PutRow(0, "SIDHost", 7);
+   Canvas.clear(1);
+   Canvas.line(0, "SIDHost", 7);
    const char *name = strrchr(TunePath, '/');
-   PutRow(2, name ? name + 1 : "(no file)", 15);   // PutRow keeps the first 40 characters
+   Canvas.line(2, name ? name + 1 : "(no file)", 15);   // the first 40 characters
    if (TuneLoaded)
    {
-      PutRow(3, Tune.name, 1);
-      PutRow(4, Tune.author, 1);
-      PutRow(5, Tune.released, 1);
+      Canvas.line(3, Tune.name, 1);
+      Canvas.line(4, Tune.author, 1);
+      Canvas.line(5, Tune.released, 1);
       snprintf(line, sizeof line, "%s v%u $%04X-$%04X %s, start song %u",
                Tune.rsid ? "RSID" : "PSID", Tune.version, Tune.loadAddr, Tune.loadEnd,
                Tune.clock == 2 ? "NTSC" : "PAL", Tune.startSong);
-      PutRow(6, line, 12);
+      Canvas.line(6, line, 12);
+      ShowCanvas();   // the bench takes up to a couple of seconds: the tune's header shows meanwhile
       BenchEmulator(line, sizeof line, line2, sizeof line2);
-      PutRow(8, line, 13);
-      PutRow(9, line2, 13);
+      Canvas.line(8, line, 13);
+      Canvas.line(9, line2, 13);
    }
-   else PutRow(3, Status, 10);
+   else Canvas.line(3, Status, 10);
    snprintf(line, sizeof line, "Machine: %s %s", (TimingVidTODClks & rvtcC128) ? "C128" : "C64",
             (TimingVidTODClks & rvtcNTSC) ? "NTSC" : "PAL");
-   PutRow(10, line, 12);
-   PutRow(23, "+/-: song  Space: pause  X: menu", 15);
+   Canvas.line(10, line, 12);
+   Canvas.line(23, "+/-: song  Space: pause  X: menu", 15);
 }
 
 static FLASHMEM void ShowKey(const uint8_t *mb)
 {
    char line[41];
    snprintf(line, sizeof line, "Key $%02X  modifiers $%02X  count %u", mb[MbKey], mb[MbMod], mb[MbSeq]);
-   PutRow(12, line, 1);
+   Canvas.line(12, line, 1);
 }
 
 // --------------------------------------------------------------- setup
@@ -577,6 +592,8 @@ void setup()
    if (Machine64 >= 0)
       SetVideoStdDMATiming(MeasuredVidStd == 0xff ? Machine64 : (uint8_t)((Machine64 & ~rvtcNTSC) | MeasuredVidStd));
 
+   Canvas.init(SidCanvasMem{(uint8_t *)CanvasAddr, (uint8_t *)CanvasAddr + SidCanvas::Cells, (uint8_t *)CanvasAddr + 2 * SidCanvas::Cells,
+                             (uint8_t *)CanvasAddr + 3 * SidCanvas::Cells, (uint8_t *)CanvasAddr + 4 * SidCanvas::Cells}, 1);
    LoadTune();
 
    // The cartridge: 8 KB at ROML, served from RAM because the PHI2 ISR may not read flash.
@@ -616,6 +633,7 @@ void loop()
    if (Playing) ServicePlayback();
    const uint32_t now = millis();
    if (Playing && now - LastStatsmS >= StatsmS) { LastStatsmS = now; ShowPlayStats(); }
+   if (StubReady && now - LastShowmS >= ShowmS) { LastShowmS = now; ShowCanvas(); }
    if (now - ResetReleasedmS < StubWaitmS || now - LastPollmS < (StubReady ? PollmS : 100)) return;
    LastPollmS = now;
 
@@ -636,12 +654,13 @@ void loop()
       }
       StubReady = true;
       LastSeq = mb[MbSeq];
+      Canvas.invalidate();   // the KERNAL cleared the screen after the reset
       DrawScreen();
-      if (CaptureNote[0]) PutRow(21, CaptureNote, 13);
+      if (CaptureNote[0]) Canvas.line(21, CaptureNote, 13);
       if (TuneLoaded)
       {
          if (StartPlayback(CurrentSong)) ShowSong();   // the start song, or the one a capture played
-         else PutRow(14, "No free page for the driver", 10);
+         else Canvas.line(14, "No free page for the driver", 10);
       }
       return;
    }
