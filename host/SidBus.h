@@ -23,13 +23,14 @@
 // from the line period. When bytes are waiting, the window is open and no call is due soon,
 // the snoop takes a short hold for the screen alone.
 //
-// The stub's key mailbox is read the same way, so no transfer of thread mode's waits for a gap
-// between calls: thread mode asks (readMail), and the next hold reads all of it on its free
-// cycles, taking one of its own if no call comes first.
+// The keyboard is scanned the same way, so no transfer of thread mode's waits for a gap between
+// calls: thread mode asks (scanKeys), and the next hold drives CIA 1's columns and reads its rows
+// on its free cycles, taking one of its own if no call comes first.
 
 #pragma once
 #include "SidCalls.h"
 #include "SidCanvas.h"
+#include "SidKeys.h"
 
 namespace SidPlayer
 {
@@ -87,13 +88,13 @@ namespace SidPlayer
    static volatile uint32_t DispBytes, RasterReads;
    static volatile uint32_t DispHolds;      // holds of their own that wrote the screen
 
-   // The mailbox, read in one hold so the 6510 cannot change it between bytes. Mail holds the
-   // last read once MailWanted is false.
-   static constexpr uint8_t MailBytes = 4;
-   static uint16_t MailAddr;
-   static volatile uint8_t Mail[MailBytes];
-   static volatile bool MailWanted;
-   static uint8_t MailStep;                 // the next byte this hold reads; MailBytes when none
+   // The keyboard (SidKeys.h): KeyMatrix holds the last scan once KeysWanted is false. A scan is
+   // a write of $DC00 and a read of $DC01: every column at once, which ends it when no key is
+   // down, then each column. It is made in one hold, so no column is read from another moment.
+   static constexpr uint8_t KeyStepsDone = 2 + 2 * SidKeys::Columns;
+   static volatile uint8_t KeyMatrix[SidKeys::Columns];
+   static volatile bool KeysWanted;
+   static uint8_t KeyStep;                  // the next step this hold makes; KeyStepsDone when none
 
    // Until WakeArm, the snoop only compares the clock: the full decision on every cycle cost the
    // emulator measurably on the bench. WakeArm is the first time a hold could be wanted
@@ -167,16 +168,23 @@ namespace SidPlayer
          SampleStep++;
          return;
       }
-      if (MailStep < MailBytes)
+      if (KeyStep < KeyStepsDone)
       {
-         uint8_t v;
-         DMA_RnW = DMA_READ;
-         DMA_StartAddr = MailAddr + MailStep;
+         const bool write = !(KeyStep & 1);
+         uint8_t v = KeyStep == 0 ? 0x00 : (uint8_t)~(1u << ((KeyStep - 2) >> 1));
+         DMA_RnW = write ? DMA_WRITE : DMA_READ;
+         DMA_StartAddr = write ? 0xDC00 : 0xDC01;
          const bool ok = DMAByte(&v);
          DMA_RnW = DMA_WRITE;
          if (!ok) return;
-         Mail[MailStep] = v;
-         if (++MailStep == MailBytes) MailWanted = false;
+         if (KeyStep == 1 && v == 0xFF)
+         {
+            for (uint8_t c = 0; c < SidKeys::Columns; c++) KeyMatrix[c] = 0xFF;
+            KeyStep = KeyStepsDone;
+         }
+         else if (!write && KeyStep > 1) KeyMatrix[(KeyStep - 2) >> 1] = v;
+         if (KeyStep < KeyStepsDone) KeyStep++;
+         if (KeyStep == KeyStepsDone) KeysWanted = false;
          return;
       }
       if (!DispPending || !inWindow(StartCycCnt)) return;
@@ -192,7 +200,7 @@ namespace SidPlayer
       }
    }
 
-   // A hold for the screen or the mailbox alone: it places the beam, reads the mailbox if asked,
+   // A hold for the screen or the keyboard alone: it places the beam, scans the keys if asked,
    // then writes while the window is open, for at most DispHoldCycles.
    static inline void runDisplay()
    {
@@ -202,7 +210,7 @@ namespace SidPlayer
       {
          while (GP6_Phi2(ReadGPIO6));   // phi2 falling
          StartCycCnt = ARM_DWT_CYCCNT;
-         if (SampleStep >= 3 && MailStep >= MailBytes && (!DispPending || !inWindow(StartCycCnt))) break;
+         if (SampleStep >= 3 && KeyStep >= KeyStepsDone && (!DispPending || !inWindow(StartCycCnt))) break;
          freeCycle();
          while (!GP6_Phi2(ReadGPIO6));
       }
@@ -222,9 +230,9 @@ namespace SidPlayer
       if (calls && (int32_t)(now - callAt) >= 0) { HoldIsCall = true; return true; }
       uint32_t wake = calls ? callAt : now + IdleWakeArm;
       // A hold of its own must end before the call's lead begins, with a lead to spare. Without
-      // room, the mailbox is read in the call's hold.
+      // room, the keys are scanned in the call's hold.
       const bool room = !calls || (int32_t)(NextDue - now) > (int32_t)(DispHoldArm + 2 * LeadArm);
-      if (MailWanted && room) { HoldIsCall = false; return true; }
+      if (KeysWanted && room) { HoldIsCall = false; return true; }
       if (DispPending)
       {
          if (!RasterKnown || (inWindow(now) && (int32_t)(WinCloseArm - now) > (int32_t)DispHoldArm))
@@ -263,7 +271,7 @@ namespace SidPlayer
       DMA_RnW = DMA_WRITE;
       DMA_FixC64Addr = DMA_ADDR_FIXED;
       SampleStep = 0;
-      MailStep = MailWanted ? 0 : MailBytes;
+      KeyStep = KeysWanted ? 0 : KeyStepsDone;
       if (!HoldIsCall)
       {
          runDisplay();
@@ -341,12 +349,11 @@ namespace SidPlayer
 
    // clockHz: the emulated machine's clock, so a tune plays at its own rate on either machine.
    // sid2, sid3: the header's extra chips (sidExtraAddr), 0 when absent. realNtsc: the machine
-   // the bus belongs to, whose beam the screen follows. mailAddr: the stub's mailbox.
-   static FLASHMEM void begin(uint32_t clockHz, uint16_t sid2, uint16_t sid3, bool realNtsc, uint16_t mailAddr)
+   // the bus belongs to, whose beam the screen follows.
+   static FLASHMEM void begin(uint32_t clockHz, uint16_t sid2, uint16_t sid3, bool realNtsc)
    {
-      MailAddr = mailAddr;
-      MailWanted = false;
-      MailStep = MailBytes;
+      KeysWanted = false;
+      KeyStep = KeyStepsDone;
       ChipBase[0] = 0xD400; ChipBase[1] = sid2; ChipBase[2] = sid3;
       LastVolume[0] = LastVolume[1] = LastVolume[2] = 0;
       ArmPerCycleQ16 = (uint32_t)(((uint64_t)F_CPU_ACTUAL << 16) / clockHz);
@@ -400,7 +407,7 @@ namespace SidPlayer
       holdOff(100);
       HaveNext = false;
       DispPending = false;
-      MailWanted = false;
+      KeysWanted = false;
       Count = 0;
       fBusSnoop = nullptr;
       asm volatile("" ::: "memory");   // fBusSnoop is not volatile: keep both stores
@@ -420,10 +427,10 @@ namespace SidPlayer
       return true;
    }
 
-   // Asks for the mailbox; Mail holds it once MailWanted is false again.
-   static FLASHMEM void readMail()
+   // Asks for a scan of the keyboard; KeyMatrix holds it once KeysWanted is false again.
+   static FLASHMEM void scanKeys()
    {
-      MailWanted = true;
+      KeysWanted = true;
       WakeArm = ARM_DWT_CYCCNT;
    }
 

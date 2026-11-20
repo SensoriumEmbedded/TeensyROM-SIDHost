@@ -317,3 +317,13 @@ test('the text canvas sends what changed, row by row', { skip }, () => {
   assert.equal(ran.status, 0, ran.stderr);
   assert.match(ran.stdout, /^PASS: canvas/);
 });
+
+test('the keyboard scan gives the keys GETIN would have', { skip }, () => {
+  const exe = path.join(dir, 'keys');
+  const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
+    path.join(import.meta.dirname, 'keys_test.cpp')], { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const ran = spawnSync(exe, { encoding: 'utf8' });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^PASS: keys/);
+});

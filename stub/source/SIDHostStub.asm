@@ -9,11 +9,13 @@
 ;
 ;   - $01 = $37, so $D000-$DFFF is I/O and a DMA write to $D4xx reaches the SID
 ;     and one to $0400/$D800 reaches the screen.
-;   - The KERNAL's own interrupt scans the keyboard; the main loop takes each
-;     key with GETIN and publishes it in the mailbox below.
-;   - Between keys the loop alternates a store and a load, so the DMA engine's
-;     safe-assert rule (a read right after a write) is met within a few cycles
-;     instead of after its read-loop timeout.
+;   - Interrupts are off once it has started: the host scans the keyboard
+;     itself through CIA 1 while the 6510 is held. The KERNAL's key scan reads
+;     for long stretches with no write between, and a hold can only start on a
+;     read right after a write (the DMA engine's safe-assert rule), so the scan
+;     delayed holds past their lead.
+;   - The loop alternates a store and a load, so a hold can start within 11
+;     cycles.
 ;   - The loop runs from RAM, not from the cartridge. A cartridge read is the
 ;     PHI2 interrupt's longest path (it drives the bus until the data hold
 ;     time), and every cycle it spends there is taken from the emulator.
@@ -22,33 +24,30 @@
 ; to $8000-$9FFF still reach RAM, and the VIC sees RAM there, so every VIC bank
 ; stays usable for the host's visuals.
 ;
-; Mailbox, in the cassette buffer (the host reads $033C-$033F while the 6510
-; is stopped, so all four bytes are from one moment; SIDHost.ino's Mailbox
-; constants must match):
-;   $033C  sequence, incremented after each new key
-;   $033D  the key, as GETIN returns it (PETSCII)
-;   $033E  the modifier keys at that moment ($028D: 1 Shift, 2 C=, 4 Ctrl)
+; In the cassette buffer (SIDHost.ino's Stub constants must match):
 ;   $033F  $A5 once this program has finished initializing
-;   $0340  scratch for the idle loop's store/load pair
-;   $0341  the main loop, copied here from the cartridge
+;   $0340  scratch for the loop's store
+;   $0341  0; anything else and the loop jumps through $0342. The host writes the
+;          vector first and this byte in a transfer of its own, so the loop never
+;          sees one without the other.
+;   $0342  the vector
+;   $0344  the main loop, copied here from the cartridge
 
-MBSEQ      = $033C
-MBKEY      = $033D
-MBMOD      = $033E
 MBREADY    = $033F
 SCRATCH    = $0340
-LOOPADDR   = $0341
+GOFLAG     = $0341
+GOVEC      = $0342
+LOOPADDR   = $0344
 READY      = $A5
 
-SHFLAG     = $028D
 COLOR      = $0286
+CIA1ICR    = $DC0D
 
 IOINIT     = $FDA3
 RAMTAS     = $FD50
 RESTOR     = $FD15
 CINT       = $FF5B
 CHROUT     = $FFD2
-GETIN      = $FFE4
 
 * = $8000
         !word coldstart          ; cold start
@@ -73,9 +72,7 @@ coldstart:
         lda #0
         sta $D020
         sta $D021
-        sta MBSEQ
-        sta MBKEY
-        sta MBMOD
+        sta GOFLAG
         lda #1
         sta COLOR
         ldx #0
@@ -89,24 +86,21 @@ coldstart:
         sta LOOPADDR,x
         dex
         bpl -
+        lda #$7F                ; CIA 1's interrupts off, one already raised dropped
+        sta CIA1ICR
+        lda CIA1ICR
         lda #READY
         sta MBREADY
-        cli
+        sei                     ; again: the banner's CHROUT ends with CLI
         jmp LOOPADDR
 
 loopsrc:
 !pseudopc LOOPADDR {
 main:
-        jsr GETIN
-        beq idle
-        sta MBKEY
-        lda SHFLAG
-        sta MBMOD
-        inc MBSEQ
-idle:
         sta SCRATCH
-        lda SCRATCH
-        jmp main
+        lda GOFLAG
+        beq main
+        jmp (GOVEC)
 }
 looplen = * - loopsrc
 

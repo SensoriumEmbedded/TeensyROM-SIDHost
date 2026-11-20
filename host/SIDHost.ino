@@ -7,7 +7,7 @@
 // It boots from the launch record the menu's Shift+Return leaves, serves the
 // cartridge, draws the tune's header on the C64 screen by DMA, times the emulator
 // on this board, plays the tune's start song (SidBus.h puts every write on its
-// cycle), reads keys from the cartridge's mailbox, and hands the machine back to
+// cycle), scans the C64's keyboard itself, and hands the machine back to
 // the menu.
 //
 //   node tools/build-host.mjs
@@ -55,10 +55,9 @@ const VmHostId vmHostId = { VM_HOSTID_MAGIC, VM_ABI, 0, 0, "SIDHost", VM_HOST_CO
 bool VMHostIO2(uint8_t, bool) { return false; }
 void VMHostPoll() {}
 
-// The cartridge's mailbox (stub/source/SIDHostStub.asm).
-enum : uint16_t { MailboxAddr = 0x033C };
-enum : uint8_t { MbSeq, MbKey, MbMod, MbReady, MailboxBytes, MailboxReady = 0xA5 };
-static_assert(MailboxBytes == SidPlayer::MailBytes, "the player reads the whole mailbox");
+// The cartridge's bytes in the cassette buffer (stub/source/SIDHostStub.asm).
+enum : uint16_t { StubReadyAddr = 0x033F, StubGoAddr = 0x0341, StubVectorAddr = 0x0342 };
+enum : uint8_t { StubReadyValue = 0xA5 };
 
 // The detail VmFail::HostReturned carries back to the menu, which prints it. ExitStubSilent
 // adds what the bus showed (StubSilentDetail), since this image has no other way to say it.
@@ -95,16 +94,14 @@ enum : uint32_t { CaptureAddr = WritesAddr, CaptureMax = ((uint32_t)VM_FAIL_BASE
 
 enum : uint32_t {
    CaptureSeconds = 60,
-   StubLoopAddr   = 0x0341,   // the stub's main loop, which starts with JSR GETIN ($20 $E4 $FF)
-   CapturePad     = 0xE4,     // the driver page offset that jumps on to the prologue: GETIN's low byte
 };
 
 enum : uint32_t {
    StubWaitmS      = 500,    // after reset release: no DMA in a C128's first ~80 mS, and the KERNAL init runs
    StubTimeoutmS   = 5000,   // a stub that has not said ready by then never will
-   PollmS          = 20,     // mailbox reads, about once a frame
+   PollmS          = 20,     // keyboard scans, about once a frame
    BenchFrames     = 50,
-   DmaFailLimit    = 10,     // consecutive mailbox polls with no read before giving up on the bus
+   DmaFailLimit    = 10,     // consecutive polls with no read before giving up on the bus
    StartLeadmS     = 20,     // the first frame is due this long after both slots are full
    StatsmS         = 1000,
    ShowmS          = 10,     // how often the canvas's changes are handed on; a 50 Hz frame is 20
@@ -136,7 +133,9 @@ static uint16_t ShownCount;       // spans handed to the player by the last show
 static uint32_t ResetReleasedmS, LastPollmS, LastStatsmS, LastShowmS;
 static bool StubReady;
 static char CaptureNote[41];      // what the last capture did, shown once the stub is back
-static uint8_t LastSeq, DmaFails;
+static uint8_t DmaFails;
+static uint8_t LastKeys[SidKeys::Columns];   // the last scan
+static uint8_t KeyCount;
 
 // ------------------------------------------------------------- the way back
 
@@ -176,7 +175,7 @@ static FLASHMEM bool C64Dma(DMA_Trans_RnW rnw, uint16_t addr, uint8_t *buf, uint
 
 // Bits 8-15: CIA1's control register A, 0 after a reset and running once the KERNAL's IOINIT
 // has started the keyboard timer, so it tells a 6510 that never ran from a cartridge that
-// crashed after it. Bits 16-23: the mailbox's ready byte. Bit 24: the reset line, 0 if
+// crashed after it. Bits 16-23: the stub's ready byte. Bit 24: the reset line, 0 if
 // something still holds it low.
 static FLASHMEM uint32_t StubSilentDetail(uint8_t ready)
 {
@@ -336,8 +335,8 @@ static FLASHMEM bool StartPlayback(uint8_t song0)
    FramesReleased = Underruns = Overflows = 0;
    EmuFrames = EmuTotalArm = EmuMaxArm = 0;
    SidPlayer::begin(Machine.ntsc() ? NtscClockHz : PalClockHz, sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr),
-                    TimingVidTODClks & rvtcNTSC, MailboxAddr);
-   SidPlayer::readMail();
+                    TimingVidTODClks & rvtcNTSC);
+   SidPlayer::scanKeys();
    const SidFrame *first = EmulateFrame(), *second = EmulateFrame();
    NextBaseQ16 = (uint64_t)(ARM_DWT_CYCCNT + StartLeadmS * (F_CPU_ACTUAL / 1000)) << 16;
    QueueFrame(first);
@@ -453,10 +452,10 @@ static FLASHMEM bool SaveCapture(const SidCapHeader &head, char *path, size_t ca
 // The current song played by the real 6510, with every SID write logged from the bus
 // (SidCapBus.h): the comparison with the emulator is the harness's --compare. The C64
 // gets the RAM image startNative builds, the same driver the emulator runs, while the
-// stub keeps running; the vectors are the prologue's to set. The last write puts
-// JMP page+$E4 over the stub's JSR GETIN: a halt inside that JSR leaves its low operand
-// $E4 either way, and the high byte is fetched last, so the stub lands on the pad. Then
-// the screen goes off (unless screenOn), the capture runs, and a reset brings the stub back.
+// stub keeps running; the vectors are the prologue's to set. The stub's loop jumps through
+// its vector once its flag is set, and the flag is the last write, a transfer of its own, so
+// the loop never finds the flag without the vector. Then the screen goes off (unless
+// screenOn), the capture runs, and a reset brings the stub back.
 static FLASHMEM void Capture(bool screenOn)
 {
    if (!TuneLoaded) return;
@@ -473,17 +472,15 @@ static FLASHMEM void Capture(bool screenOn)
    const uint16_t prologue = Machine.startNative(song, !screenOn);
    uint8_t *ram = (uint8_t *)EmuRamAddr;
    const uint16_t page = (uint16_t)(Machine.driverPage() << 8);
-   ram[page + CapturePad] = 0x4C;
-   ram[page + CapturePad + 1] = (uint8_t)prologue;
-   ram[page + CapturePad + 2] = (uint8_t)(prologue >> 8);
-   uint8_t jump[3] = {0x4C, CapturePad, (uint8_t)(page >> 8)};
+   uint8_t vector[2] = {(uint8_t)prologue, (uint8_t)(prologue >> 8)}, go = 1;
 
    SetExROMDeassert;   // a tune at $8000-$9FFF reads its own bytes; the stub runs from RAM
    const bool sent = C64Dma(DMA_WRITE, page, ram + page, 256, DMA_ADDR_INCREMENT) &&
                      C64Dma(DMA_WRITE, Tune.loadAddr, ram + Tune.loadAddr, Tune.loadEnd - Tune.loadAddr + 1u, DMA_ADDR_INCREMENT) &&
                      C64Dma(DMA_WRITE, 0xFFFA, ram + 0xFFFA, 6, DMA_ADDR_INCREMENT) &&
                      C64Dma(DMA_WRITE, 0x02A6, ram + 0x02A6, 1, DMA_ADDR_INCREMENT) &&
-                     C64Dma(DMA_WRITE, StubLoopAddr, jump, sizeof jump, DMA_ADDR_INCREMENT);
+                     C64Dma(DMA_WRITE, StubVectorAddr, vector, sizeof vector, DMA_ADDR_INCREMENT) &&
+                     C64Dma(DMA_WRITE, StubGoAddr, &go, 1, DMA_ADDR_FIXED);
    if (sent)
    {
       SidCapBus::begin((SidCapRecord *)CaptureAddr, CaptureMax, sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr));
@@ -544,10 +541,25 @@ static FLASHMEM void DrawScreen()
    Canvas.line(23, "+/-: song  Space: pause  X: menu", 15);
 }
 
-static FLASHMEM void ShowKey(const uint8_t *mb)
+// A keyboard scan by DMA, as the player makes it in its holds, for when nothing plays.
+static FLASHMEM bool ScanKeysDma(uint8_t scan[SidKeys::Columns])
+{
+   uint8_t columns = 0x00, rows = 0xFF;
+   if (!C64Dma(DMA_WRITE, 0xDC00, &columns, 1, DMA_ADDR_FIXED) || !C64Dma(DMA_READ, 0xDC01, &rows, 1, DMA_ADDR_FIXED)) return false;
+   memset(scan, 0xFF, SidKeys::Columns);
+   if (rows == 0xFF) return true;
+   for (uint8_t c = 0; c < SidKeys::Columns; c++)
+   {
+      columns = (uint8_t)~(1u << c);
+      if (!C64Dma(DMA_WRITE, 0xDC00, &columns, 1, DMA_ADDR_FIXED) || !C64Dma(DMA_READ, 0xDC01, &scan[c], 1, DMA_ADDR_FIXED)) return false;
+   }
+   return true;
+}
+
+static FLASHMEM void ShowKey(SidKeys::Key key)
 {
    char line[41];
-   snprintf(line, sizeof line, "Key $%02X  modifiers $%02X  count %u", mb[MbKey], mb[MbMod], mb[MbSeq]);
+   snprintf(line, sizeof line, "Key $%02X  modifiers $%02X  count %u", key.code, key.mods, ++KeyCount);
    Canvas.line(12, line, 1);
 }
 
@@ -639,31 +651,22 @@ void loop()
    if (now - ResetReleasedmS < StubWaitmS || now - LastPollmS < (StubReady ? PollmS : 100)) return;
    LastPollmS = now;
 
-   // While a tune plays, the player reads the mailbox on its own holds: the read asked for at
-   // the last poll (or at the start) is taken here and the next one asked for.
-   uint8_t mb[MailboxBytes];
-   const bool read = Playing ? !SidPlayer::MailWanted : C64Dma(DMA_READ, MailboxAddr, mb, sizeof mb, DMA_ADDR_INCREMENT);
-   if (!read)
-   {
-      if (++DmaFails >= DmaFailLimit) ReturnToMenu(ExitDmaFailed);
-      return;
-   }
-   DmaFails = 0;
-   if (Playing)
-   {
-      for (uint8_t i = 0; i < MailboxBytes; i++) mb[i] = SidPlayer::Mail[i];
-      SidPlayer::readMail();
-   }
-
    if (!StubReady)
    {
-      if (mb[MbReady] != MailboxReady)
+      uint8_t ready = 0;
+      if (!C64Dma(DMA_READ, StubReadyAddr, &ready, 1, DMA_ADDR_FIXED))
       {
-         if (now - ResetReleasedmS > StubTimeoutmS) ReturnToMenu(StubSilentDetail(mb[MbReady]));
+         if (++DmaFails >= DmaFailLimit) ReturnToMenu(ExitDmaFailed);
+         return;
+      }
+      DmaFails = 0;
+      if (ready != StubReadyValue)
+      {
+         if (now - ResetReleasedmS > StubTimeoutmS) ReturnToMenu(StubSilentDetail(ready));
          return;
       }
       StubReady = true;
-      LastSeq = mb[MbSeq];
+      memset(LastKeys, 0xFF, sizeof LastKeys);
       Canvas.invalidate();   // the KERNAL cleared the screen after the reset
       DrawScreen();
       if (CaptureNote[0]) Canvas.line(21, CaptureNote, 13);
@@ -675,17 +678,36 @@ void loop()
       return;
    }
 
-   if (mb[MbSeq] == LastSeq) return;
-   LastSeq = mb[MbSeq];
-   ShowKey(mb);
-   switch (mb[MbKey])   // PETSCII, as GETIN returns it
+   // While a tune plays, the player scans the keys in its own holds: the scan asked for at the
+   // last poll (or at the start) is taken here and the next one asked for.
+   uint8_t scan[SidKeys::Columns];
+   const bool read = Playing ? !SidPlayer::KeysWanted : ScanKeysDma(scan);
+   if (!read)
    {
-      case 'X': ReturnToMenu(ExitKey); break;
-      case '+': ChangeSong(1); break;
-      case '-': ChangeSong(-1); break;
-      case ' ': TogglePause(); break;
-      case 'C': Capture(false); break;
-      case 0xC3: Capture(true); break;   // Shift+C: the screen stays on, badlines and all
+      if (++DmaFails >= DmaFailLimit) ReturnToMenu(ExitDmaFailed);
+      return;
+   }
+   DmaFails = 0;
+   if (Playing)
+   {
+      for (uint8_t c = 0; c < SidKeys::Columns; c++) scan[c] = SidPlayer::KeyMatrix[c];
+      SidPlayer::scanKeys();
+   }
+   SidKeys::Key keys[4];
+   const size_t n = SidKeys::pressed(LastKeys, scan, keys, 4);
+   memcpy(LastKeys, scan, sizeof LastKeys);
+   for (size_t i = 0; i < n && StubReady; i++)   // a capture ends with the stub restarting
+   {
+      ShowKey(keys[i]);
+      switch (keys[i].code)   // as GETIN would have returned it
+      {
+         case 'X': ReturnToMenu(ExitKey); break;
+         case '+': ChangeSong(1); break;
+         case '-': ChangeSong(-1); break;
+         case ' ': TogglePause(); break;
+         case 'C': Capture(false); break;
+         case 0xC3: Capture(true); break;   // Shift+C: the screen stays on, badlines and all
+      }
    }
 }
 

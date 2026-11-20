@@ -235,10 +235,10 @@ FLASHMEM void SidMachine::start(uint8_t song0)
 //   LDA #d011 STA $D011 LDA #d012 STA $D012 LDA #mask STA $D01A LDA #$FF STA $D019
 //   JMP entry
 //
-// A real C64 arrives with the KERNAL's timer interrupt running; the emulated one
-// arrives as m6526_init leaves it. Both leave it in the state start() sets. The
-// vectors are set here, behind the SEI, and not by the host's DMA, because the
-// KERNAL's interrupt would follow them into the driver before the prologue ran.
+// A real C64 arrives from the stub, interrupts off and CIA 1's timer running; the
+// emulated one arrives as m6526_init leaves it. Both leave it in the state start()
+// sets. The vectors are set here, behind the SEI, and not by the host's DMA, so an
+// interrupt still pending cannot follow them into the driver before the prologue ran.
 // The wait for raster line $FA does two things. The VIC reads the screen-off bit
 // only at line $30, so a frame already past it keeps its badlines; from the bottom
 // border, init runs into a frame with none. And the timers and init start at the
