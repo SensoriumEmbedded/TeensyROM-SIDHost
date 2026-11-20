@@ -58,6 +58,7 @@ void VMHostPoll() {}
 // The cartridge's mailbox (stub/source/SIDHostStub.asm).
 enum : uint16_t { MailboxAddr = 0x033C };
 enum : uint8_t { MbSeq, MbKey, MbMod, MbReady, MailboxBytes, MailboxReady = 0xA5 };
+static_assert(MailboxBytes == SidPlayer::MailBytes, "the player reads the whole mailbox");
 
 // The detail VmFail::HostReturned carries back to the menu, which prints it. ExitStubSilent
 // adds what the bus showed (StubSilentDetail), since this image has no other way to say it.
@@ -103,11 +104,11 @@ enum : uint32_t {
    StubTimeoutmS   = 5000,   // a stub that has not said ready by then never will
    PollmS          = 20,     // mailbox reads, about once a frame
    BenchFrames     = 50,
-   DmaFailLimit    = 10,     // consecutive failed mailbox reads before giving up on the bus
+   DmaFailLimit    = 10,     // consecutive mailbox polls with no read before giving up on the bus
    StartLeadmS     = 20,     // the first frame is due this long after both slots are full
    StatsmS         = 1000,
    ShowmS          = 10,     // how often the canvas's changes are handed on; a 50 Hz frame is 20
-   DmaGuarduS      = 300,    // a screen or mailbox transfer waits for a gap this long before the next call
+   DmaGuarduS      = 300,    // a transfer during playback waits for a gap this long before the next call
    DmaGuardWaitmS  = 20,     // but not longer: a tune that writes all the time leaves none
    DmaIdleWaitmS   = 100,    // a call already holding the bus is over long before this
 };
@@ -335,7 +336,8 @@ static FLASHMEM bool StartPlayback(uint8_t song0)
    FramesReleased = Underruns = Overflows = 0;
    EmuFrames = EmuTotalArm = EmuMaxArm = 0;
    SidPlayer::begin(Machine.ntsc() ? NtscClockHz : PalClockHz, sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr),
-                    TimingVidTODClks & rvtcNTSC);
+                    TimingVidTODClks & rvtcNTSC, MailboxAddr);
+   SidPlayer::readMail();
    const SidFrame *first = EmulateFrame(), *second = EmulateFrame();
    NextBaseQ16 = (uint64_t)(ARM_DWT_CYCCNT + StartLeadmS * (F_CPU_ACTUAL / 1000)) << 16;
    QueueFrame(first);
@@ -637,13 +639,21 @@ void loop()
    if (now - ResetReleasedmS < StubWaitmS || now - LastPollmS < (StubReady ? PollmS : 100)) return;
    LastPollmS = now;
 
+   // While a tune plays, the player reads the mailbox on its own holds: the read asked for at
+   // the last poll (or at the start) is taken here and the next one asked for.
    uint8_t mb[MailboxBytes];
-   if (!C64Dma(DMA_READ, MailboxAddr, mb, sizeof mb, DMA_ADDR_INCREMENT))
+   const bool read = Playing ? !SidPlayer::MailWanted : C64Dma(DMA_READ, MailboxAddr, mb, sizeof mb, DMA_ADDR_INCREMENT);
+   if (!read)
    {
       if (++DmaFails >= DmaFailLimit) ReturnToMenu(ExitDmaFailed);
       return;
    }
    DmaFails = 0;
+   if (Playing)
+   {
+      for (uint8_t i = 0; i < MailboxBytes; i++) mb[i] = SidPlayer::Mail[i];
+      SidPlayer::readMail();
+   }
 
    if (!StubReady)
    {

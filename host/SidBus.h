@@ -22,6 +22,10 @@
 // $D011/$D012 on its first free cycles to place the beam; between holds the position follows
 // from the line period. When bytes are waiting, the window is open and no call is due soon,
 // the snoop takes a short hold for the screen alone.
+//
+// The stub's key mailbox is read the same way, so no transfer of thread mode's waits for a gap
+// between calls: thread mode asks (readMail), and the next hold reads all of it on its free
+// cycles, taking one of its own if no call comes first.
 
 #pragma once
 #include "SidCalls.h"
@@ -80,7 +84,16 @@ namespace SidPlayer
    static volatile uint32_t WinOpenArm, WinCloseArm;   // the current or next window, when RasterKnown
    static uint8_t SampleStep, SampleHi, SampleLo;      // the read of $D011, $D012, $D011 this hold
    static uint32_t SampleArm;
-   static volatile uint32_t DispBytes, DispHolds, RasterReads;
+   static volatile uint32_t DispBytes, RasterReads;
+   static volatile uint32_t DispHolds;      // holds of their own that wrote the screen
+
+   // The mailbox, read in one hold so the 6510 cannot change it between bytes. Mail holds the
+   // last read once MailWanted is false.
+   static constexpr uint8_t MailBytes = 4;
+   static uint16_t MailAddr;
+   static volatile uint8_t Mail[MailBytes];
+   static volatile bool MailWanted;
+   static uint8_t MailStep;                 // the next byte this hold reads; MailBytes when none
 
    // Until WakeArm, the snoop only compares the clock: the full decision on every cycle cost the
    // emulator measurably on the bench. WakeArm is the first time a hold could be wanted
@@ -154,6 +167,18 @@ namespace SidPlayer
          SampleStep++;
          return;
       }
+      if (MailStep < MailBytes)
+      {
+         uint8_t v;
+         DMA_RnW = DMA_READ;
+         DMA_StartAddr = MailAddr + MailStep;
+         const bool ok = DMAByte(&v);
+         DMA_RnW = DMA_WRITE;
+         if (!ok) return;
+         Mail[MailStep] = v;
+         if (++MailStep == MailBytes) MailWanted = false;
+         return;
+      }
       if (!DispPending || !inWindow(StartCycCnt)) return;
       const SidSpan &s = DispSpans[DispIndex];
       uint8_t v = s.data[DispOffset];
@@ -167,20 +192,21 @@ namespace SidPlayer
       }
    }
 
-   // A hold for the screen alone: it places the beam, then writes while the window is open,
-   // for at most DispHoldCycles.
+   // A hold for the screen or the mailbox alone: it places the beam, reads the mailbox if asked,
+   // then writes while the window is open, for at most DispHoldCycles.
    static inline void runDisplay()
    {
+      const uint32_t bytesBefore = DispBytes;
       while (!GP6_Phi2(ReadGPIO6));
       for (uint32_t cycle = 0; cycle < DispHoldCycles; cycle++)
       {
          while (GP6_Phi2(ReadGPIO6));   // phi2 falling
          StartCycCnt = ARM_DWT_CYCCNT;
-         if (SampleStep >= 3 && (!DispPending || !inWindow(StartCycCnt))) break;
+         if (SampleStep >= 3 && MailStep >= MailBytes && (!DispPending || !inWindow(StartCycCnt))) break;
          freeCycle();
          while (!GP6_Phi2(ReadGPIO6));
       }
-      DispHolds = DispHolds + 1;
+      if (DispBytes != bytesBefore) DispHolds = DispHolds + 1;
    }
 
    static inline void wakeBy(uint32_t &wake, uint32_t at)
@@ -195,10 +221,12 @@ namespace SidPlayer
       const uint32_t callAt = NextDue - LeadArm;
       if (calls && (int32_t)(now - callAt) >= 0) { HoldIsCall = true; return true; }
       uint32_t wake = calls ? callAt : now + IdleWakeArm;
+      // A hold of its own must end before the call's lead begins, with a lead to spare. Without
+      // room, the mailbox is read in the call's hold.
+      const bool room = !calls || (int32_t)(NextDue - now) > (int32_t)(DispHoldArm + 2 * LeadArm);
+      if (MailWanted && room) { HoldIsCall = false; return true; }
       if (DispPending)
       {
-         // A screen hold must end before the call's own lead begins, with a lead to spare.
-         const bool room = !calls || (int32_t)(NextDue - now) > (int32_t)(DispHoldArm + 2 * LeadArm);
          if (!RasterKnown || (inWindow(now) && (int32_t)(WinCloseArm - now) > (int32_t)DispHoldArm))
          {
             if (room) { HoldIsCall = false; return true; }
@@ -235,6 +263,7 @@ namespace SidPlayer
       DMA_RnW = DMA_WRITE;
       DMA_FixC64Addr = DMA_ADDR_FIXED;
       SampleStep = 0;
+      MailStep = MailWanted ? 0 : MailBytes;
       if (!HoldIsCall)
       {
          runDisplay();
@@ -312,9 +341,12 @@ namespace SidPlayer
 
    // clockHz: the emulated machine's clock, so a tune plays at its own rate on either machine.
    // sid2, sid3: the header's extra chips (sidExtraAddr), 0 when absent. realNtsc: the machine
-   // the bus belongs to, whose beam the screen follows.
-   static FLASHMEM void begin(uint32_t clockHz, uint16_t sid2, uint16_t sid3, bool realNtsc)
+   // the bus belongs to, whose beam the screen follows. mailAddr: the stub's mailbox.
+   static FLASHMEM void begin(uint32_t clockHz, uint16_t sid2, uint16_t sid3, bool realNtsc, uint16_t mailAddr)
    {
+      MailAddr = mailAddr;
+      MailWanted = false;
+      MailStep = MailBytes;
       ChipBase[0] = 0xD400; ChipBase[1] = sid2; ChipBase[2] = sid3;
       LastVolume[0] = LastVolume[1] = LastVolume[2] = 0;
       ArmPerCycleQ16 = (uint32_t)(((uint64_t)F_CPU_ACTUAL << 16) / clockHz);
@@ -368,6 +400,7 @@ namespace SidPlayer
       holdOff(100);
       HaveNext = false;
       DispPending = false;
+      MailWanted = false;
       Count = 0;
       fBusSnoop = nullptr;
       asm volatile("" ::: "memory");   // fBusSnoop is not volatile: keep both stores
@@ -385,6 +418,13 @@ namespace SidPlayer
       DispPending = n > 0;
       WakeArm = ARM_DWT_CYCCNT;
       return true;
+   }
+
+   // Asks for the mailbox; Mail holds it once MailWanted is false again.
+   static FLASHMEM void readMail()
+   {
+      MailWanted = true;
+      WakeArm = ARM_DWT_CYCCNT;
    }
 
    // Ends a pause with the queued calls moved later, so the next one is due leadArm from now

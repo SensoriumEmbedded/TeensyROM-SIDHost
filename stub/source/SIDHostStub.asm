@@ -22,8 +22,9 @@
 ; to $8000-$9FFF still reach RAM, and the VIC sees RAM there, so every VIC bank
 ; stays usable for the host's visuals.
 ;
-; Mailbox, in the cassette buffer (the host reads $033C-$033F with one 4-byte
-; DMA read; SIDHost.ino's Mailbox constants must match):
+; Mailbox, in the cassette buffer (the host reads $033C-$033F while the 6510
+; is stopped, so all four bytes are from one moment; SIDHost.ino's Mailbox
+; constants must match):
 ;   $033C  sequence, incremented after each new key
 ;   $033D  the key, as GETIN returns it (PETSCII)
 ;   $033E  the modifier keys at that moment ($028D: 1 Shift, 2 C=, 4 Ctrl)
