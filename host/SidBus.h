@@ -35,9 +35,10 @@
 namespace SidPlayer
 {
    // Cycles before a call's first write that the hold is asked for. The safe assert waits for a
-   // read after a write. The stub's idle loop makes one every few cycles, but the KERNAL's
-   // keyboard interrupt can delay it: the bench measured up to ~55 cycles, and 40 left calls late.
-   static constexpr uint32_t LeadCycles = 80;
+   // read after a write, which the stub's loop makes every 11 cycles; the bench measured the hold
+   // at most 13 cycles after it was asked for. The interrupt spins through what is left, so every
+   // cycle here beyond the margin is taken from the emulator.
+   static constexpr uint32_t LeadCycles = 30;
    // No call is chained into a hold if it would end more than this long after the hold began: the
    // same bound SidFramePair's maxSpan puts on one call. So one interrupt keeps the CPU for at most
    // this, or for a single call of up to maxSpan plus its lead.
@@ -62,7 +63,7 @@ namespace SidPlayer
    static volatile uint32_t FramesDone, Calls, Writes, LateCalls;
    static volatile uint32_t Chained;        // calls run in the hold of the call before them
    static volatile uint32_t BaWaits;        // cycles writes waited for BA: up to ~40 for each badline a call runs into
-   static volatile int32_t MinSlackArm;     // the least time left when a held bus reached a call, before its due time
+   static volatile int32_t MinSlackArm;     // the least time left when a hold reached its first call: what LeadCycles buys
 
    // The call at Ring[Head], NextCall, and when it is due. The snoop runs on every bus cycle, so
    // this is worked out once per call (aim) and the cycles in between only compare the clock.
@@ -285,14 +286,14 @@ namespace SidPlayer
       // Runs calls while the bus is held. A call due sooner than LeadCycles after the last one
       // ends could not be held again in time, so it runs in this hold too, unless it would take
       // the hold past ChainCycles (the emulator needs the CPU back) or thread mode wants the bus.
-      for (bool more = true; more;)
+      for (bool more = true, first = true; more; first = false)
       {
          const uint32_t callDue = NextDue;
          const Slot &s = Ring[Head];
          const SidCall &c = s.frame->calls[NextCall];
          const BusWrite *w = s.frame->writes + c.first;
          const int32_t slack = (int32_t)(callDue - ARM_DWT_CYCCNT);
-         if (slack < MinSlackArm) MinSlackArm = slack;
+         if (first && slack < MinSlackArm) MinSlackArm = slack;   // a chained call's lead is what the last one left
          if (slack < 0) LateCalls = LateCalls + 1;
          // The reads above can run past phi2 high after a chained call; the cycle count below must
          // start from a falling edge, or DMAByte times its write from the middle of phi2 low.
