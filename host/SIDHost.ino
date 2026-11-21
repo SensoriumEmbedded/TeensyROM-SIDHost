@@ -306,19 +306,19 @@ static FLASHMEM SidFrame EmptySlot(uint8_t n)
                    SlotCallsMax, SlotWritesMax, 0, 0, 0, 0, false};
 }
 
-// Hands a frame to the player with the time it is due. A frame due in the past means the
-// emulator fell behind: the clock starts again from now, a tempo glitch instead of a burst
-// of calls played back to back.
+// Hands a frame to the player with the time it is due. A frame the player cannot start in time
+// means the emulator fell behind: the clock starts again from the time the player gives it, a
+// tempo glitch instead of a burst of calls played back to back.
 static FLASHMEM void QueueFrame(const SidFrame *f)
 {
    uint32_t base = (uint32_t)(NextBaseQ16 >> 16);
-   if ((int32_t)(base - ARM_DWT_CYCCNT) < 0)
+   const uint32_t asked = base;
+   SidPlayer::queue(f, base);
+   if (base != asked)
    {
       Underruns++;
-      base = ARM_DWT_CYCCNT + SidPlayer::LeadArm * 2;
       NextBaseQ16 = (uint64_t)base << 16;
    }
-   SidPlayer::queue(f, base);
    NextBaseQ16 += (uint64_t)Machine.cyclesPerFrame() * SidPlayer::ArmPerCycleQ16;
 }
 

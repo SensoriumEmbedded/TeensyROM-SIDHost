@@ -81,6 +81,10 @@ namespace SidPlayer
    static volatile uint16_t DispCount, DispIndex, DispOffset;
    static volatile bool DispPending;        // bytes of the last show() are still to go
    static uint32_t ArmPerLine, ArmPerFrame, DispHoldArm;
+   static uint32_t BusPerArmQ32;            // the real machine's cycles per ARM cycle, 0.32
+   // The room a hold of its own needs before the next call: its grant (two leads, since a badline
+   // can hold it back), at most DispHoldCycles, then the call's lead.
+   static uint32_t SoloRoomArm;
    static uint16_t LinesPerFrame;
    static volatile bool RasterKnown;
    static volatile uint32_t WinOpenArm, WinCloseArm;   // the current or next window, when RasterKnown
@@ -201,16 +205,25 @@ namespace SidPlayer
       }
    }
 
+   // The real machine's bus cycles in `arm` ARM cycles, to the nearest.
+   static inline uint32_t busCycles(uint32_t arm)
+   {
+      return (uint32_t)(((uint64_t)arm * BusPerArmQ32 + 0x80000000u) >> 32);
+   }
+
    // A hold for the screen or the keyboard alone: it places the beam, scans the keys if asked,
-   // then writes while the window is open, for at most DispHoldCycles.
+   // then writes while the window is open, for at most DispHoldCycles. Timed by the clock, as a
+   // pass can take two bus cycles (see the call loop).
    static inline void runDisplay()
    {
       const uint32_t bytesBefore = DispBytes;
       while (!GP6_Phi2(ReadGPIO6));
-      for (uint32_t cycle = 0; cycle < DispHoldCycles; cycle++)
+      const uint32_t began = ARM_DWT_CYCCNT;
+      for (;;)
       {
          while (GP6_Phi2(ReadGPIO6));   // phi2 falling
          StartCycCnt = ARM_DWT_CYCCNT;
+         if (StartCycCnt - began >= DispHoldArm) break;
          if (SampleStep >= 3 && KeyStep >= KeyStepsDone && (!DispPending || !inWindow(StartCycCnt))) break;
          freeCycle();
          while (!GP6_Phi2(ReadGPIO6));
@@ -230,9 +243,9 @@ namespace SidPlayer
       const uint32_t callAt = NextDue - LeadArm;
       if (calls && (int32_t)(now - callAt) >= 0) { HoldIsCall = true; return true; }
       uint32_t wake = calls ? callAt : now + IdleWakeArm;
-      // A hold of its own must end before the call's lead begins, with a lead to spare. Without
-      // room, the keys are scanned in the call's hold.
-      const bool room = !calls || (int32_t)(NextDue - now) > (int32_t)(DispHoldArm + 2 * LeadArm);
+      // A hold of its own must end before the call's lead begins (SoloRoomArm). Without room, the
+      // keys are scanned in the call's hold.
+      const bool room = !calls || (int32_t)(NextDue - now) > (int32_t)SoloRoomArm;
       if (KeysWanted && room) { HoldIsCall = false; return true; }
       if (DispPending)
       {
@@ -299,12 +312,17 @@ namespace SidPlayer
          // start from a falling edge, or DMAByte times its write from the middle of phi2 low.
          while (!GP6_Phi2(ReadGPIO6));
          bool started = false;
-         uint32_t cycle = 0, slip = 0, next = 0;
+         uint32_t startedAt = 0, slip = 0, next = 0;
          while (next < c.count)
          {
             while (GP6_Phi2(ReadGPIO6));   // phi2 falling
-            StartCycCnt = ARM_DWT_CYCCNT;
-            if (!started) started = (int32_t)(StartCycCnt - callDue) >= 0;
+            const uint32_t fell = ARM_DWT_CYCCNT;
+            StartCycCnt = fell;
+            if (!started && (int32_t)(fell - callDue) >= 0) { started = true; startedAt = fell; }
+            // From the clock, not the passes: DMAByte times its write in nS and can finish after
+            // the next falling edge, most often on NTSC's shorter cycle, so a pass can take two
+            // cycles. A write whose cycle went by lands on the next one; the rest keep theirs.
+            const uint32_t cycle = started ? busCycles(fell - startedAt) : 0;
             if (started && cycle >= w[next].offset + slip)
             {
                uint8_t value = w[next].value;
@@ -323,8 +341,7 @@ namespace SidPlayer
                else slip++;
             }
             else freeCycle();
-            if (started) cycle++;
-            while (!GP6_Phi2(ReadGPIO6));  // through phi2 rising, so each pass is one cycle
+            while (!GP6_Phi2(ReadGPIO6));  // through phi2 rising
          }
          Calls = Calls + 1;
          Writes = Writes + c.count;
@@ -363,8 +380,10 @@ namespace SidPlayer
       const uint32_t realHz = realNtsc ? 1022727 : 985248, perLine = realNtsc ? 65 : 63;
       LinesPerFrame = realNtsc ? 263 : 312;
       ArmPerLine = (uint32_t)((uint64_t)F_CPU_ACTUAL * perLine / realHz);
+      BusPerArmQ32 = (uint32_t)(((uint64_t)realHz << 32) / F_CPU_ACTUAL);
       ArmPerFrame = ArmPerLine * LinesPerFrame;
       DispHoldArm = (uint32_t)((uint64_t)F_CPU_ACTUAL * DispHoldCycles / realHz);
+      SoloRoomArm = DispHoldArm + 3 * LeadArm;
       IdleWakeArm = F_CPU_ACTUAL / 4;
       WakeArm = ARM_DWT_CYCCNT;
       Head = Count = 0;
@@ -454,13 +473,19 @@ namespace SidPlayer
       return moved;
    }
 
-   // False when the ring is full.
-   static FLASHMEM bool queue(const SidFrame *frame, uint32_t base)
+   // False when the ring is full. `base`, the time the frame's cycle 0 is due, comes back moved
+   // later if the player could not start the frame's first call in time: from an empty ring the
+   // snoop may be in a hold of its own (SoloRoomArm), otherwise the call needs its lead and grant.
+   static FLASHMEM bool queue(const SidFrame *frame, uint32_t &base)
    {
       __disable_irq();
       const bool room = Count < 2;
       if (room)
       {
+         const uint32_t first = frame->callCount ? (uint32_t)(((uint64_t)frame->calls[0].at * ArmPerCycleQ16) >> 16) : 0;
+         const int32_t ahead = (int32_t)(base + first - ARM_DWT_CYCCNT);
+         const int32_t need = (int32_t)(HaveNext ? 2 * LeadArm : SoloRoomArm);
+         if (ahead < need) base += (uint32_t)(need - ahead);
          Ring[(Head + Count) & 1] = Slot{frame, base};
          Count = Count + 1;
          if (!HaveNext)
