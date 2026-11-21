@@ -327,3 +327,13 @@ test('the keyboard scan gives the keys GETIN would have', { skip }, () => {
   assert.equal(ran.status, 0, ran.stderr);
   assert.match(ran.stdout, /^PASS: keys/);
 });
+
+test('the visuals see SID 1 as the tune played it', { skip }, () => {
+  const exe = path.join(dir, 'state');
+  const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
+    path.join(import.meta.dirname, 'state_test.cpp'), path.join(HOST_DIR, 'SidState.cpp')], { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const ran = spawnSync(exe, { encoding: 'utf8' });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^PASS: SID state/);
+});

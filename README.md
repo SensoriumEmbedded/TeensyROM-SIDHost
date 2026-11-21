@@ -5,12 +5,14 @@ image that lives in its own flash slot and is installed and removed without
 reflashing the board. It plays a `.sid` by emulating the tune on the Teensy
 (MOS 6502 and 6526 cores from floooh's chips, zlib) and replaying each SID write
 to the real chip by DMA, on the bus cycle the emulated machine made it. The real
-C64 runs only a small cartridge stub that passes keys to the host.
+C64 runs only a small cartridge stub, with interrupts off; the host scans its
+keyboard and draws its screen while the C64 is held for the SID writes.
 
 Status: Phases 0-2 are done (emulation checked against siddump over the HVSC
 collection, cycle-scheduled playback, subsong and pause keys, bus capture
-comparison against a real 6510). The plan's later phases (RSID and BASIC tunes,
-visualizations) are open.
+comparison against a real 6510). Phase 3, the visualizations, is under way: F1
+shows the SID's registers as the tune writes them, F3 the player's own
+counters. RSID and BASIC tunes are open.
 
 ## Layout
 

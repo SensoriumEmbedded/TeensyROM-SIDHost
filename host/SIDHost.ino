@@ -42,6 +42,8 @@ Stream *CmdChannel = &Serial;
 #include "Common/VMRegistry.h"
 #include "SidMachine.h"
 #include "SidBus.h"
+#include "SidState.h"
+#include "VisLights.h"
 #include "SidCapBus.h"
 #include "SIDHostStub.bin.h"
 
@@ -136,6 +138,22 @@ static char CaptureNote[41];      // what the last capture did, shown once the s
 static uint8_t DmaFails;
 static uint8_t LastKeys[SidKeys::Columns];   // the last scan
 static uint8_t KeyCount;
+
+// The views F1, F3, F5 and F7 switch between. Each draws rows ViewFirstRow-ViewLastRow from
+// SID 1 as the tune has played it; the rest of the screen is the same in all of them.
+struct SidVisual
+{
+   const char *name;                                // on the bottom row
+   void (*enter)(SidCanvas &);                      // what stays while the view shows
+   void (*frame)(const SidState &, SidCanvas &);    // after each frame the player finishes
+};
+enum : uint8_t { LightsView, StatsView, ViewCount };
+enum : uint8_t { ViewFirstRow = 8, ViewLastRow = 18, ViewBarRow = 24 };
+static SidState Played;
+static uint8_t View = LightsView;
+static char BenchText[2][41], MachineText[41], KeyText[41];   // the Stats view's lines
+static FLASHMEM void SetView(uint8_t view);
+static FLASHMEM void DrawView();
 
 // ------------------------------------------------------------- the way back
 
@@ -336,6 +354,7 @@ static FLASHMEM bool StartPlayback(uint8_t song0)
    EmuFrames = EmuTotalArm = EmuMaxArm = 0;
    SidPlayer::begin(Machine.ntsc() ? NtscClockHz : PalClockHz, sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr),
                     TimingVidTODClks & rvtcNTSC);
+   Played.reset(sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr));
    SidPlayer::scanKeys();
    const SidFrame *first = EmulateFrame(), *second = EmulateFrame();
    NextBaseQ16 = (uint64_t)(ARM_DWT_CYCCNT + StartLeadmS * (F_CPU_ACTUAL / 1000)) << 16;
@@ -359,7 +378,7 @@ static FLASHMEM void ChangeSong(int step)
 {
    if (!TuneLoaded || Tune.songs < 2) return;
    StopPlayback();
-   if (!StartPlayback((uint8_t)((CurrentSong + Tune.songs + step) % Tune.songs))) Canvas.line(14, "No free page for the driver", 10);
+   if (!StartPlayback((uint8_t)((CurrentSong + Tune.songs + step) % Tune.songs))) Canvas.line(21, "No free page for the driver", 10);
    ShowSong();
 }
 
@@ -403,12 +422,22 @@ static FLASHMEM void TogglePause()
 static FLASHMEM void ServicePlayback()
 {
    if (Paused) return;
-   for (const uint32_t done = SidPlayer::FramesDone; FramesReleased != done; FramesReleased++) Frames.release();
+   bool played = false;
+   for (const uint32_t done = SidPlayer::FramesDone; FramesReleased != done; FramesReleased++)
+   {
+      const SidFrame &f = *Frames.front();   // the player is done with it: what the visuals show
+      Played.newFrame();
+      for (uint16_t i = 0; i < f.writeCount; i++) Played.write(f.writes[i].addr, f.writes[i].value);
+      Frames.release();
+      played = true;
+   }
+   if (played) DrawView();
    if (Frames.ready() < 2) QueueFrame(EmulateFrame());
 }
 
 static FLASHMEM void ShowPlayStats()
 {
+   if (View != StatsView) return;
    char line[48];
    const uint32_t perCycle = SidPlayer::ArmPerCycleQ16 >> 16, perUs = F_CPU_ACTUAL / 1000000;
    const int32_t slack = SidPlayer::MinSlackArm;
@@ -515,7 +544,7 @@ static FLASHMEM void Capture(bool screenOn)
 
 static FLASHMEM void DrawScreen()
 {
-   char line[48], line2[48];
+   char line[48];
    Canvas.clear(1);
    Canvas.line(0, "SIDHost", 7);
    const char *name = strrchr(TunePath, '/');
@@ -530,15 +559,13 @@ static FLASHMEM void DrawScreen()
                Tune.clock == 2 ? "NTSC" : "PAL", Tune.startSong);
       Canvas.line(6, line, 12);
       ShowCanvas();   // the bench takes up to a couple of seconds: the tune's header shows meanwhile
-      BenchEmulator(line, sizeof line, line2, sizeof line2);
-      Canvas.line(8, line, 13);
-      Canvas.line(9, line2, 13);
+      BenchEmulator(BenchText[0], sizeof BenchText[0], BenchText[1], sizeof BenchText[1]);
    }
    else Canvas.line(3, Status, 10);
-   snprintf(line, sizeof line, "Machine: %s %s", (TimingVidTODClks & rvtcC128) ? "C128" : "C64",
+   snprintf(MachineText, sizeof MachineText, "Machine: %s %s", (TimingVidTODClks & rvtcC128) ? "C128" : "C64",
             (TimingVidTODClks & rvtcNTSC) ? "NTSC" : "PAL");
-   Canvas.line(10, line, 12);
    Canvas.line(23, "+/-: song  Space: pause  X: menu", 15);
+   SetView(View);
 }
 
 // A keyboard scan by DMA, as the player makes it in its holds, for when nothing plays.
@@ -558,9 +585,45 @@ static FLASHMEM bool ScanKeysDma(uint8_t scan[SidKeys::Columns])
 
 static FLASHMEM void ShowKey(SidKeys::Key key)
 {
-   char line[41];
-   snprintf(line, sizeof line, "Key $%02X  modifiers $%02X  count %u", key.code, key.mods, ++KeyCount);
-   Canvas.line(12, line, 1);
+   snprintf(KeyText, sizeof KeyText, "Key $%02X  modifiers $%02X  count %u", key.code, key.mods, ++KeyCount);
+   if (View == StatsView) Canvas.line(12, KeyText, 1);
+}
+
+// ------------------------------------------------------------- views
+
+// The bench, the machine, the last key and the player's counters, for the developer.
+static FLASHMEM void StatsEnter(SidCanvas &c)
+{
+   c.line(8, BenchText[0], 13);
+   c.line(9, BenchText[1], 13);
+   c.line(10, MachineText, 12);
+   c.line(12, KeyText, 1);
+   if (Playing) ShowPlayStats();
+}
+
+static FLASHMEM void StatsFrame(const SidState &, SidCanvas &) {}   // the counters go once a second
+
+static const SidVisual Views[ViewCount] = {
+   {"Lights", VisLights::enter, VisLights::frame},
+   {"Stats", StatsEnter, StatsFrame},
+};
+
+static FLASHMEM void DrawView() { Views[View].frame(Played, Canvas); }
+
+static FLASHMEM void SetView(uint8_t view)
+{
+   View = view;
+   for (uint8_t row = ViewFirstRow; row <= ViewLastRow; row++) Canvas.line(row, "", 1);
+   Views[view].enter(Canvas);
+   Views[view].frame(Played, Canvas);
+   Canvas.line(ViewBarRow, "", 1);
+   uint8_t col = 0;
+   for (uint8_t v = 0; v < ViewCount; v++)
+   {
+      char name[16];
+      snprintf(name, sizeof name, "F%u %s", 1 + 2 * v, Views[v].name);
+      col += Canvas.text(col, ViewBarRow, name, v == view ? 1 : 11) + 2;
+   }
 }
 
 // --------------------------------------------------------------- setup
@@ -608,6 +671,7 @@ void setup()
 
    Canvas.init(SidCanvasMem{(uint8_t *)CanvasAddr, (uint8_t *)CanvasAddr + SidCanvas::Cells, (uint8_t *)CanvasAddr + 2 * SidCanvas::Cells,
                              (uint8_t *)CanvasAddr + 3 * SidCanvas::Cells, (uint8_t *)CanvasAddr + 4 * SidCanvas::Cells}, 1);
+   Played.reset(0, 0);   // nothing written yet, for a view drawn before any tune plays
    LoadTune();
 
    // The cartridge: 8 KB at ROML, served from RAM because the PHI2 ISR may not read flash.
@@ -673,7 +737,7 @@ void loop()
       if (TuneLoaded)
       {
          if (StartPlayback(CurrentSong)) ShowSong();   // the start song, or the one a capture played
-         else Canvas.line(14, "No free page for the driver", 10);
+         else Canvas.line(21, "No free page for the driver", 10);
       }
       return;
    }
@@ -707,6 +771,9 @@ void loop()
          case ' ': TogglePause(); break;
          case 'C': Capture(false); break;
          case 0xC3: Capture(true); break;   // Shift+C: the screen stays on, badlines and all
+         case 0x85: case 0x86: case 0x87: case 0x88:   // F1, F3, F5, F7
+            if (keys[i].code - 0x85 < ViewCount) SetView((uint8_t)(keys[i].code - 0x85));
+            break;
       }
    }
 }
