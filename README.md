@@ -11,8 +11,8 @@ keyboard and draws its screen while the C64 is held for the SID writes.
 Status: Phases 0-2 are done (emulation checked against siddump over the HVSC
 collection, cycle-scheduled playback, subsong and pause keys, bus capture
 comparison against a real 6510). Phase 3, the visualizations, is under way: F1
-shows the SID's registers as the tune writes them, F3 the player's own
-counters. RSID and BASIC tunes are open.
+shows the SID's registers as the tune writes them, F3 a piano roll, F5 the
+player's own counters. RSID and BASIC tunes are open.
 
 ## Layout
 

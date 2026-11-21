@@ -18,6 +18,10 @@
 #else
 #define FLASHMEM
 #endif
+// The emulator's inner loop starts on a cache-line boundary. Where it lands otherwise depends on
+// every function linked before it, and on the bench an unrelated change that moved it 44 bytes
+// made the same code measurably slower.
+#define SID_HOT __attribute__((aligned(32)))
 
 // ------------------------------------------------------------------ setup
 
@@ -273,7 +277,7 @@ FLASHMEM uint16_t SidMachine::startNative(uint8_t song0, bool blank)
 uint8_t SidMachine::portIn(void *) { return 0x17; }
 void SidMachine::portOut(uint8_t data, void *user) { static_cast<SidMachine *>(user)->cpuPort_ = data; }
 
-uint8_t SidMachine::read(uint16_t a)
+SID_HOT uint8_t SidMachine::read(uint16_t a)
 {
    const uint8_t bank = cpuPort_ & 7;
    if (a >= 0xE000) return (bank & 2) ? mem_.kernal[a - 0xE000] : mem_.ram[a];
@@ -287,7 +291,7 @@ uint8_t SidMachine::read(uint16_t a)
    return mem_.ram[a];
 }
 
-void SidMachine::write(uint16_t a, uint8_t v)
+SID_HOT void SidMachine::write(uint16_t a, uint8_t v)
 {
    const uint8_t bank = cpuPort_ & 7;
    if (a >= 0xD000 && a < 0xE000 && (bank & 3) != 0 && (bank & 4)) ioWrite(a, v);
@@ -296,7 +300,7 @@ void SidMachine::write(uint16_t a, uint8_t v)
 
 static inline bool inSid(uint16_t base, uint16_t a) { return base && a >= base && a < base + 0x20; }
 
-uint8_t SidMachine::ioRead(uint16_t a)
+SID_HOT uint8_t SidMachine::ioRead(uint16_t a)
 {
    if (a < 0xD400)
    {
@@ -337,7 +341,7 @@ void SidMachine::record(uint16_t a, uint8_t v)
    else writeOverflow_ = true;
 }
 
-void SidMachine::ioWrite(uint16_t a, uint8_t v)
+SID_HOT void SidMachine::ioWrite(uint16_t a, uint8_t v)
 {
    if (a < 0xD400)
    {
@@ -369,7 +373,7 @@ void SidMachine::ioWrite(uint16_t a, uint8_t v)
 
 // ------------------------------------------------------------------ clock
 
-void SidMachine::tick()
+SID_HOT void SidMachine::tick()
 {
    pins_ = m6502_tick(&cpu_, pins_);
    const uint16_t addr = M6502_GET_ADDR(pins_);
@@ -487,7 +491,7 @@ void SidMachine::skipIdle(uint32_t cycles)
    skipped_ += cycles;
 }
 
-void SidMachine::runFrame()
+SID_HOT void SidMachine::runFrame()
 {
    for (uint32_t n = cyclesPerFrame(); n;)
    {

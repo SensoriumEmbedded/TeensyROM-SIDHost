@@ -337,3 +337,13 @@ test('the visuals see SID 1 as the tune played it', { skip }, () => {
   assert.equal(ran.status, 0, ran.stderr);
   assert.match(ran.stdout, /^PASS: SID state/);
 });
+
+test('a frequency register reads as the note the real chip sounds', { skip }, () => {
+  const exe = path.join(dir, 'notes');
+  const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
+    path.join(import.meta.dirname, 'notes_test.cpp'), path.join(HOST_DIR, 'SidNotes.cpp')], { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const ran = spawnSync(exe, { encoding: 'utf8' });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^PASS: notes/);
+});

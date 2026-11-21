@@ -2,7 +2,7 @@
 //
 // The register view: each voice's registers in hex with its waveform and gate, a light per
 // register that fades in the frames after it is written, the filter, and a pitch bar per
-// voice. ROM characters only. It draws in SidVisual's rows (VisFirstRow to VisLastRow).
+// voice. ROM characters only. It draws in the view rows (ViewFirstRow to ViewLastRow).
 #pragma once
 #include <stdio.h>
 #include "SidCanvas.h"

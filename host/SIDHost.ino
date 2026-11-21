@@ -44,6 +44,7 @@ Stream *CmdChannel = &Serial;
 #include "SidBus.h"
 #include "SidState.h"
 #include "VisLights.h"
+#include "VisRoll.h"
 #include "SidCapBus.h"
 #include "SIDHostStub.bin.h"
 
@@ -147,7 +148,7 @@ struct SidVisual
    void (*enter)(SidCanvas &);                      // what stays while the view shows
    void (*frame)(const SidState &, SidCanvas &);    // after each frame the player finishes
 };
-enum : uint8_t { LightsView, StatsView, ViewCount };
+enum : uint8_t { LightsView, RollView, StatsView, ViewCount };   // F1, F3, F5
 enum : uint8_t { ViewFirstRow = 8, ViewLastRow = 18, ViewBarRow = 24 };
 static SidState Played;
 static uint8_t View = LightsView;
@@ -605,6 +606,7 @@ static FLASHMEM void StatsFrame(const SidState &, SidCanvas &) {}   // the count
 
 static const SidVisual Views[ViewCount] = {
    {"Lights", VisLights::enter, VisLights::frame},
+   {"Roll", VisRoll::enter, VisRoll::frame},
    {"Stats", StatsEnter, StatsFrame},
 };
 
@@ -672,6 +674,7 @@ void setup()
    Canvas.init(SidCanvasMem{(uint8_t *)CanvasAddr, (uint8_t *)CanvasAddr + SidCanvas::Cells, (uint8_t *)CanvasAddr + 2 * SidCanvas::Cells,
                              (uint8_t *)CanvasAddr + 3 * SidCanvas::Cells, (uint8_t *)CanvasAddr + 4 * SidCanvas::Cells}, 1);
    Played.reset(0, 0);   // nothing written yet, for a view drawn before any tune plays
+   VisRoll::setClock((TimingVidTODClks & rvtcNTSC) ? NtscClockHz : PalClockHz);
    LoadTune();
 
    // The cartridge: 8 KB at ROML, served from RAM because the PHI2 ISR may not read flash.
