@@ -17,6 +17,7 @@ struct SidState
    uint8_t age[Regs];      // frames since the one that last wrote the register (0: the latest); Never before its first write
    uint32_t frames;        // frames played since reset
    uint16_t sid2, sid3;    // the header's extra chips, which sit in SID 1's mirror range: not SID 1
+   uint8_t muted = 0;      // bit v: voice v is silent on the chip from the next frame (SidMute.h); reset leaves it
 
    void reset(uint16_t extra2, uint16_t extra3);
    // One write as the player put it on the bus: SID 1 at $D400 or any of its mirrors up to

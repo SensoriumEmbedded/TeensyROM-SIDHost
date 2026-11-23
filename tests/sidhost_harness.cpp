@@ -340,7 +340,7 @@ int main(int argc, char **argv)
       std::vector<SidCall> callBuf[2] = {std::vector<SidCall>(slotCalls), std::vector<SidCall>(slotCalls)};
       std::vector<BusWrite> busBuf[2] = {std::vector<BusWrite>(slotWrites), std::vector<BusWrite>(slotWrites)};
       SidFramePair pair;
-      auto slot = [&](int i) { return SidFrame{callBuf[i].data(), busBuf[i].data(), (uint16_t)callBuf[i].size(), (uint16_t)busBuf[i].size(), 0, 0, 0, 0, false}; };
+      auto slot = [&](int i) { return SidFrame{callBuf[i].data(), busBuf[i].data(), (uint16_t)callBuf[i].size(), (uint16_t)busBuf[i].size(), 0, 0, 0, 0, false, 0}; };
       pair.init(slot(0), slot(1), writes.data(), (uint32_t)writes.size());
       if (maxGap >= 0) pair.maxGap = (uint32_t)maxGap;
       if (maxSpanArg >= 0) pair.maxSpan = (uint32_t)maxSpanArg;

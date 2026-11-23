@@ -382,6 +382,16 @@ test('the scope draws each voice from the model and sends what changed', { skip 
   assert.match(ran.stdout, /^PASS: scope/);
 });
 
+test('a muted voice sounds nothing on the chip while the visuals keep what the tune played', { skip }, () => {
+  const exe = path.join(dir, 'mute');
+  const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
+    path.join(import.meta.dirname, 'mute_test.cpp'), path.join(HOST_DIR, 'SidMute.cpp'), path.join(HOST_DIR, 'SidState.cpp')], { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const ran = spawnSync(exe, { encoding: 'utf8' });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^PASS: mute/);
+});
+
 test('the spectrum puts each tone in its band at its level, through the filter and volume', { skip }, () => {
   const exe = path.join(dir, 'spectrum');
   const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,

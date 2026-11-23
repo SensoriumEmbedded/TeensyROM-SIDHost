@@ -51,12 +51,6 @@ namespace VisLights
    {
       c.line(Head, "   Freq PW  Ct AD SR Wave Mod G", 12);
       c.text(LightCol, Head, "Written", 12);
-      for (uint8_t v = 0; v < 3; v++)
-      {
-         char label[3] = {'V', (char)('1' + v), 0};
-         c.text(0, Voice1 + v, label, VisColors::Voice[v]);
-         c.text(0, Bar1 + v, label, VisColors::Voice[v]);
-      }
       c.text(0, Levels, "Cut", 12);
       c.text(21, Levels, "Vol", 12);
    }
@@ -66,12 +60,15 @@ namespace VisLights
       char line[41], f[11];
       for (uint8_t v = 0; v < 3; v++)
       {
+         const char label[3] = {'V', (char)('1' + v), 0};
+         c.text(0, Voice1 + v, label, VisColors::name(v, s.muted));
+         c.text(0, Bar1 + v, label, VisColors::name(v, s.muted));
          flags(f, s.control(v));
          snprintf(line, sizeof line, "%04X %03X %02X %02X %02X %s", s.freq(v), s.pulse(v), s.control(v),
                   s.attackDecay(v), s.sustainRelease(v), f);
          c.text(3, Voice1 + v, line, 1, 29);
          for (uint8_t r = 0; r < 7; r++) c.put(LightCol + r, Voice1 + v, SidCanvas::Solid, lightColor(s.age[v * 7 + r]));
-         c.bar(3, Bar1 + v, 37, pitchLevel(s.freq(v)), 40, VisColors::voice(v, s.gate(v)), 11);
+         c.bar(3, Bar1 + v, 37, pitchLevel(s.freq(v)), 40, VisColors::drawn(v, s.muted, s.gate(v)), 11);
       }
       const uint8_t in = s.filtered(), mode = s.mode();
       snprintf(line, sizeof line, "Cut %03X Res %X In %c%c%c%c %c%c%c%c Vol %X", s.cutoff(), s.resonance(),

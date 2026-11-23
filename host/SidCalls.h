@@ -14,7 +14,11 @@
 #include <stdint.h>
 #include "SidMachine.h"
 
-struct BusWrite { uint16_t offset; uint16_t addr; uint8_t value; };  // offset: cycles after the call's first write
+// offset: cycles after the call's first write. value goes to the chip; played is what the tune
+// wrote, which differs only for a muted voice (SidMute.h). played takes what was padding, so the
+// snoop's view of the struct is unchanged.
+struct BusWrite { uint16_t offset; uint16_t addr; uint8_t value; uint8_t played; };
+static_assert(sizeof(BusWrite) == 6, "the bus snoop's write records keep their size");
 
 struct SidCall
 {
@@ -33,13 +37,14 @@ struct SidFrame
    uint32_t number;      // frames since the pair was reset
    uint32_t startCycle;  // the machine's cycle counter at the frame's first cycle
    bool overflow;        // writes were dropped: the machine's buffer or this frame's lists filled
+   uint16_t hostWrites;  // the list's last writes are the host's, not the tune's (SidMute.h)
 };
 
 // Cuts writes[0..n) of a frame that began at machine cycle frameStart into f's lists.
 // A frame is shorter than 65,536 cycles, so every position fits 16 bits.
 inline void sidCutCalls(const SidWrite *writes, uint32_t n, uint32_t frameStart, uint32_t maxGap, uint32_t maxSpan, SidFrame &f)
 {
-   f.callCount = f.writeCount = 0;
+   f.callCount = f.writeCount = f.hostWrites = 0;
    SidCall *call = nullptr;
    uint32_t last = 0;
    for (uint32_t i = 0; i < n; i++)
@@ -52,7 +57,7 @@ inline void sidCutCalls(const SidWrite *writes, uint32_t n, uint32_t frameStart,
          *call = SidCall{(uint16_t)at, 0, f.writeCount, 0};
       }
       if (f.writeCount == f.writeCap) { f.overflow = true; return; }
-      f.writes[f.writeCount++] = BusWrite{(uint16_t)(at - call->at), writes[i].addr, writes[i].value};
+      f.writes[f.writeCount++] = BusWrite{(uint16_t)(at - call->at), writes[i].addr, writes[i].value, writes[i].value};
       call->span = (uint16_t)(at - call->at);
       call->count++;
       last = at;
@@ -73,9 +78,9 @@ public:
    }
    void reset() { head_ = count_ = 0; number_ = 0; }
 
-   // Runs the machine's next frame into the free slot and returns it; nullptr, with nothing run,
-   // when both are full.
-   const SidFrame *produce(SidMachine &m)
+   // Runs the machine's next frame into the free slot and returns it, to change before it is
+   // queued; nullptr, with nothing run, when both are full.
+   SidFrame *produce(SidMachine &m)
    {
       if (count_ == 2) return nullptr;
       SidFrame &f = slot_[(head_ + count_) & 1];

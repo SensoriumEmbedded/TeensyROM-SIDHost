@@ -59,13 +59,13 @@ namespace VisScope
             Traced[v] = key;
             TracedLanes |= (uint8_t)(1 << v);
          }
-         const uint8_t color = VisColors::voice(v, s.gate(v));
+         const uint8_t color = VisColors::drawn(v, s.muted, s.gate(v));
          for (uint8_t col = 0; col < SidPlot::Cols; col++)
             for (uint8_t row = 0; row < SidPlot::Rows; row++)
                c.put(LaneCol + col, LaneRow[v] + row, SidPlot::code(v, col, row), color);
          const char label[3] = {'V', (char)('1' + v), 0};
          const uint8_t ctl = s.control(v), row = LaneRow[v] + 1;
-         c.text(0, LaneRow[v], label, color, RingCol);
+         c.text(0, LaneRow[v], label, VisColors::name(v, s.muted, s.gate(v)), RingCol);
          c.put(RingCol, LaneRow[v], SidCanvas::screenCode('R'), ctl & SidState::Ring ? LitColor : UnlitColor);
          c.put(SyncCol, LaneRow[v], SidCanvas::screenCode('S'), ctl & SidState::Sync ? LitColor : UnlitColor);
          for (uint8_t i = 0; i < SidPlot::Glyphs; i++)

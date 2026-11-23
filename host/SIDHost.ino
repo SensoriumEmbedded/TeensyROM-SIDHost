@@ -43,6 +43,7 @@ Stream *CmdChannel = &Serial;
 #include "SidMachine.h"
 #include "SidBus.h"
 #include "SidState.h"
+#include "SidMute.h"
 #include "VisLights.h"
 #include "VisRoll.h"
 #include "VisScope.h"
@@ -164,8 +165,9 @@ struct SidVisual
    void (*frame)(const SidState &, SidCanvas &);    // after each frame the player finishes
 };
 enum : uint8_t { LightsView, RollView, ScopeView, SpectrumView, StatsView, ViewCount };   // F1, F3, F5, F7, F8
-enum : uint8_t { ViewFirstRow = 8, ViewLastRow = 18, ViewBarRow = 24 };
+enum : uint8_t { ViewFirstRow = 8, ViewLastRow = 18, ViewBarRow = 24, MuteDigitsCol = 28 };   // the help row's 123
 static SidState Played;
+static SidMute Mute;   // silences Played.muted's voices on the chip
 static uint8_t View = LightsView;
 static char BenchText[2][41], MachineText[41], KeyText[41];   // the Stats view's lines
 // The time the visuals took after each frame played, per view: feeding the model, sampling,
@@ -174,6 +176,7 @@ static uint32_t VisFrames[ViewCount], VisMaxArm[ViewCount];
 static uint64_t VisTotalArm[ViewCount];
 static FLASHMEM void SetView(uint8_t view);
 static FLASHMEM void DrawView();
+static FLASHMEM void ShowMutes();
 
 // ------------------------------------------------------------- the way back
 
@@ -358,7 +361,7 @@ static FLASHMEM SidMachineMem EmuMem()
 static FLASHMEM SidFrame EmptySlot(uint8_t n)
 {
    return SidFrame{(SidCall *)SlotCallsAddr + n * SlotCallsMax, (BusWrite *)SlotWritesAddr + n * SlotWritesMax,
-                   SlotCallsMax, SlotWritesMax, 0, 0, 0, 0, false};
+                   SlotCallsMax, SlotWritesMax, 0, 0, 0, 0, false, 0};
 }
 
 // Hands a frame to the player with the time it is due. A frame the player cannot start in time
@@ -380,8 +383,9 @@ static FLASHMEM void QueueFrame(const SidFrame *f)
 static FLASHMEM const SidFrame *EmulateFrame()
 {
    const uint32_t t = ARM_DWT_CYCCNT;
-   const SidFrame *f = Frames.produce(Machine);
+   SidFrame *f = Frames.produce(Machine);
    const uint32_t spent = ARM_DWT_CYCCNT - t;
+   Mute.apply(*f, Played, Machine.cyclesPerFrame());
    EmuFrames++;
    EmuTotalArm += spent;
    if (spent > EmuMaxArm) EmuMaxArm = spent;
@@ -413,6 +417,7 @@ static FLASHMEM bool StartPlayback(uint8_t song0)
    SidPlayer::begin(Machine.ntsc() ? NtscClockHz : PalClockHz, sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr),
                     TimingVidTODClks & rvtcNTSC);
    Played.reset(sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr));
+   Mute.reset(Played);   // after Played's chips: the first frames are muted with them
    VisScope::Model.reset(Machine.cycle());
    VisSpectrum::Spectrum.reset(Machine.cycle(), (TimingVidTODClks & rvtcNTSC) ? NtscClockHz : PalClockHz);
    SidPlayer::scanKeys();
@@ -496,16 +501,16 @@ static FLASHMEM void ServicePlayback()
       for (uint16_t c = 0; c < f.callCount; c++)
       {
          const SidCall &call = f.calls[c];
-         for (uint16_t i = call.first; i < call.first + call.count; i++)
+         for (uint16_t i = call.first; i < call.first + call.count && i < f.writeCount - f.hostWrites; i++)
          {
             const BusWrite &w = f.writes[i];
-            Played.write(w.addr, w.value);
+            Played.write(w.addr, w.played);
             const int8_t reg = Played.sid1Reg(w.addr);
             if (reg < 0) continue;
             const uint32_t at = f.startCycle + call.at + w.offset;
             if (sampled) VisSpectrum::Spectrum.sampleTo(model, at);
-            model.write((uint8_t)reg, w.value, at);
-            VisSpectrum::Spectrum.write((uint8_t)reg, w.value);
+            model.write((uint8_t)reg, w.played, at);
+            VisSpectrum::Spectrum.write((uint8_t)reg, w.played);
          }
       }
       const uint32_t end = f.startCycle + Machine.cyclesPerFrame();
@@ -683,7 +688,8 @@ static FLASHMEM void DrawScreen()
    else Canvas.line(3, Status, 10);
    snprintf(MachineText, sizeof MachineText, "Machine: %s %s", (TimingVidTODClks & rvtcC128) ? "C128" : "C64",
             (TimingVidTODClks & rvtcNTSC) ? "NTSC" : "PAL");
-   Canvas.line(23, "+/-: song  Space: pause  X: menu", 15);
+   Canvas.line(23, "+/- song  Space pause  Mute 123  X menu", 15);
+   ShowMutes();
    SetView(View);
 }
 
@@ -700,6 +706,25 @@ static FLASHMEM bool ScanKeysDma(uint8_t scan[SidKeys::Columns])
       if (!C64Dma(DMA_WRITE, 0xDC00, &columns, 1, DMA_ADDR_FIXED) || !C64Dma(DMA_READ, 0xDC01, &scan[c], 1, DMA_ADDR_FIXED)) return false;
    }
    return true;
+}
+
+// The help row's "Mute 123", as the menu's SID player shows it: a muted voice's digit is an x.
+static FLASHMEM void ShowMutes()
+{
+   for (uint8_t v = 0; v < 3; v++)
+   {
+      const bool muted = Played.muted & (1 << v);
+      Canvas.put((uint8_t)(MuteDigitsCol + v), 23, SidCanvas::screenCode(muted ? 'x' : (char)('1' + v)), muted ? 11 : 15);
+   }
+}
+
+// Voice v of SID 1 silent on the chip, or back, from the next frame emulated; the views mark it
+// at once.
+static FLASHMEM void ToggleMute(uint8_t v)
+{
+   Played.muted ^= (uint8_t)(1 << v);
+   ShowMutes();
+   DrawView();
 }
 
 static FLASHMEM void ShowKey(SidKeys::Key key)
@@ -819,6 +844,26 @@ FLASHMEM void setup()
 
 // ---------------------------------------------------------------- loop
 
+// A key as GETIN would have returned it. noinline: loop() runs from ITCM, and what the compiler
+// folds into it lands there too.
+static FLASHMEM __attribute__((noinline)) void HandleKey(uint8_t code)
+{
+   switch (code)
+   {
+      case 'X': ReturnToMenu(ExitKey); break;
+      case '+': ChangeSong(1); break;
+      case '-': ChangeSong(-1); break;
+      case ' ': TogglePause(); break;
+      case 'C': Capture(false); break;
+      case 0xC3: Capture(true); break;   // Shift+C: the screen stays on, badlines and all
+      case 0x85: case 0x86: case 0x87: case 0x88:   // F1, F3, F5, F7
+         SetView((uint8_t)(code - 0x85));
+         break;
+      case 0x8C: SetView(StatsView); break;   // F8
+      case '1': case '2': case '3': ToggleMute((uint8_t)(code - '1')); break;
+   }
+}
+
 void loop()
 {
    FollowVideoStd();
@@ -894,19 +939,7 @@ void loop()
    for (size_t i = 0; i < n && StubReady; i++)   // a capture ends with the stub restarting
    {
       ShowKey(keys[i]);
-      switch (keys[i].code)   // as GETIN would have returned it
-      {
-         case 'X': ReturnToMenu(ExitKey); break;
-         case '+': ChangeSong(1); break;
-         case '-': ChangeSong(-1); break;
-         case ' ': TogglePause(); break;
-         case 'C': Capture(false); break;
-         case 0xC3: Capture(true); break;   // Shift+C: the screen stays on, badlines and all
-         case 0x85: case 0x86: case 0x87: case 0x88:   // F1, F3, F5, F7
-            SetView((uint8_t)(keys[i].code - 0x85));
-            break;
-         case 0x8C: SetView(StatsView); break;   // F8
-      }
+      HandleKey(keys[i].code);
    }
 }
 

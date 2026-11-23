@@ -3,7 +3,8 @@
 // The piano roll: pitch across, C1 to G7 at two semitones a cell (a half block each), and
 // time running up the screen, the newest step at the bottom. A held note is a column that
 // does not move as the rows scroll, so the canvas sends only where notes change. Voices
-// playing noise are drawn grey: their "note" is the noise rate. Below the roll, each voice's
+// playing noise are drawn dark grey: their "note" is the noise rate. A muted voice's notes are
+// grey, as it was when they played. Below the roll, each voice's
 // note by name. ROM characters only; it draws in the view rows (ViewFirstRow to ViewLastRow).
 #pragma once
 #include "SidCanvas.h"
@@ -16,7 +17,7 @@ namespace VisRoll
    enum : uint8_t { Ruler = 8, Top = 9, Rows = 9, Names = 18 };
    enum : uint8_t { StepFrames = 3 };               // frames to a row: 9 rows show about half a second
    enum : uint8_t { Low = 24, High = 103 };         // C1 and G7, MIDI numbering
-   enum : uint8_t { None, Tone, Noise };
+   enum : uint8_t { None, Tone, Noise, Muted };   // Muted: a tone the chip did not sound
    enum : uint8_t { LeftHalf = 0x61, RightHalf = 0xE1, Less = 0x3C, More = 0x3E };   // screen codes
 
    struct Mark { uint8_t note, kind; };
@@ -32,7 +33,8 @@ namespace VisRoll
    static FLASHMEM Mark markOf(const SidState &s, uint8_t v)
    {
       if (!s.gate(v)) return Mark{0, None};
-      return Mark{Notes.note(s.freq(v)), (uint8_t)(s.control(v) & SidState::Noise ? Noise : Tone)};
+      const uint8_t kind = s.control(v) & SidState::Noise ? Noise : (s.muted >> v) & 1 ? Muted : Tone;
+      return Mark{Notes.note(s.freq(v)), kind};
    }
 
    static FLASHMEM void clear(uint32_t frames)
@@ -51,7 +53,7 @@ namespace VisRoll
       {
          const Mark m = marks[v];
          if (m.kind == None) continue;
-         const uint8_t color = m.kind == Tone ? VisColors::Voice[v] : 11;
+         const uint8_t color = m.kind == Tone ? VisColors::Voice[v] : m.kind == Muted ? VisColors::MutedDrawn : 11;
          // Out of range: a marker at the edge, where no note in range is drawn already.
          if (m.note < Low || m.note > High)
          {
@@ -105,8 +107,8 @@ namespace VisRoll
          char name[4] = "---";
          if (s.freq(v)) SidNotes::name(Notes.note(s.freq(v)), name);
          snprintf(line, sizeof line, "V%u", (unsigned)(v + 1));
-         c.text((uint8_t)(v * 13), Names, line, VisColors::Voice[v], 3);
-         c.text((uint8_t)(v * 13 + 3), Names, m.kind == Noise ? "noise" : name, m.kind == Tone ? 1 : 11, 9);
+         c.text((uint8_t)(v * 13), Names, line, VisColors::name(v, s.muted), 3);
+         c.text((uint8_t)(v * 13 + 3), Names, m.kind == Noise ? "noise" : name, m.kind == Tone ? 1 : m.kind == Muted ? VisColors::MutedDrawn : 11, 9);
       }
    }
 }
