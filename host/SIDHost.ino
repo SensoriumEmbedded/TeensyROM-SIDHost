@@ -670,7 +670,7 @@ static FLASHMEM void DrawScreen()
 {
    char line[48];
    Canvas.clear(1);
-   Canvas.line(0, "SIDHost", 7);
+   Canvas.line(0, "TeensyROM SIDHost", 7);
    const char *name = strrchr(TunePath, '/');
    Canvas.line(2, name ? name + 1 : "(no file)", 15);   // the first 40 characters
    if (TuneLoaded)
@@ -853,7 +853,7 @@ static FLASHMEM __attribute__((noinline)) void HandleKey(uint8_t code)
       case 'X': ReturnToMenu(ExitKey); break;
       case '+': ChangeSong(1); break;
       case '-': ChangeSong(-1); break;
-      case ' ': TogglePause(); break;
+      case ' ': case 'P': case 0x8A: TogglePause(); break;   // P and F4 as the menu's SID player has them
       case 'C': Capture(false); break;
       case 0xC3: Capture(true); break;   // Shift+C: the screen stays on, badlines and all
       case 0x85: case 0x86: case 0x87: case 0x88:   // F1, F3, F5, F7
