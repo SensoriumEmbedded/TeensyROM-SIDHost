@@ -24,6 +24,11 @@
 ; to $8000-$9FFF still reach RAM, and the VIC sees RAM there, so every VIC bank
 ; stays usable for the host's visuals.
 ;
+; The character ROM's first set (upper case and graphics) is copied to
+; CHARRAM, where the host's scope view points the VIC ($D018 = $18). There
+; screen codes $00-$3F keep their ROM shapes for the view's text, and the host
+; redraws $40-$FF as plot cells by DMA.
+;
 ; In the cassette buffer (SIDHost.ino's Stub constants must match):
 ;   $033F  $A5 once this program has finished initializing
 ;   $0340  scratch for the loop's store
@@ -39,6 +44,11 @@ GOFLAG     = $0341
 GOVEC      = $0342
 LOOPADDR   = $0344
 READY      = $A5
+
+CHARROM    = $D000
+CHARRAM    = $2000
+SRC        = $FB                ; zero-page pointers for the copy
+DST        = $FD
 
 COLOR      = $0286
 CIA1ICR    = $DC0D
@@ -67,6 +77,24 @@ coldstart:
         jsr CINT
         lda #$2F
         sta $00
+        lda #$33                ; the character ROM at $D000 in place of I/O, interrupts off
+        sta $01
+        ldy #0
+        sty SRC
+        sty DST
+        lda #>CHARROM
+        sta SRC+1
+        lda #>CHARRAM
+        sta DST+1
+        ldx #8                  ; 2 KB: the first character set
+-       lda (SRC),y
+        sta (DST),y
+        iny
+        bne -
+        inc SRC+1
+        inc DST+1
+        dex
+        bne -
         lda #$37
         sta $01
         lda #0
