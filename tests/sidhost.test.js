@@ -382,6 +382,16 @@ test('the scope draws each voice from the model and sends what changed', { skip 
   assert.match(ran.stdout, /^PASS: scope/);
 });
 
+test('the spectrum puts each tone in its band at its level, through the filter and volume', { skip }, () => {
+  const exe = path.join(dir, 'spectrum');
+  const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
+    path.join(import.meta.dirname, 'spectrum_test.cpp'), path.join(HOST_DIR, 'SidSpectrum.cpp'), path.join(HOST_DIR, 'SidSynth.cpp')], { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const ran = spawnSync(exe, { encoding: 'utf8' });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^PASS: spectrum/);
+});
+
 test('the SID model matches a cycle-by-cycle reference', { skip }, () => {
   const exe = path.join(dir, 'synth');
   const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,

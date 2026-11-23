@@ -46,6 +46,7 @@ Stream *CmdChannel = &Serial;
 #include "VisLights.h"
 #include "VisRoll.h"
 #include "VisScope.h"
+#include "VisSpectrum.h"
 #include "SidCapBus.h"
 #include "SIDHostStub.bin.h"
 
@@ -79,13 +80,15 @@ enum : uint32_t {
    FileAddr     = EmuColorAddr + 0x400,     // the .sid file: header, load address, 64 KB of data
    FileMax      = 0x7C + 2 + 0x10000,
    // The screen: the canvas's two planes, what was sent of each, and the stage the spans point
-   // into; the scope's cells, what was sent of them, and their stage. Below CaptureAddr, so a
-   // capture leaves it alone.
+   // into; the scope's cells, what was sent of them, and their stage; the spectrum's samples,
+   // its FFT's two halves and its cosine table. Below CaptureAddr, so a capture leaves it alone.
    CanvasAddr   = (FileAddr + FileMax + 31) & ~31u,
    SpansAddr    = CanvasAddr + 6 * SidCanvas::Cells,
    SpansMax     = 256,                      // per show(); a full redraw is 50, the rest wait a turn
    PlotAddr     = SpansAddr + SpansMax * sizeof(SidSpan),
-   WritesAddr   = (PlotAddr + 3 * SidPlot::Bytes + 31) & ~31u,
+   SpectrumAddr = (PlotAddr + 3 * SidPlot::Bytes + 31) & ~31u,
+   SpectrumBytes = (3 * SidSpectrum::Size + SidSpectrum::Size / 2 + 1) * sizeof(float),
+   WritesAddr   = (SpectrumAddr + SpectrumBytes + 31) & ~31u,
    WritesMax    = 4096,                     // one frame's writes, before they are cut into calls
    SlotCallsMax  = 1024,                    // per frame slot; the HVSC corpus peaks at 258 calls and 419 writes a frame
    SlotWritesMax = WritesMax,
@@ -152,7 +155,7 @@ static uint8_t DmaFails;
 static uint8_t LastKeys[SidKeys::Columns];   // the last scan
 static uint8_t KeyCount;
 
-// The views F1, F3, F5 and F7 switch between. Each draws rows ViewFirstRow-ViewLastRow from
+// The views F1, F3, F5, F7 and F8 (Shift+F7) switch between. Each draws rows ViewFirstRow-ViewLastRow from
 // SID 1 as the tune has played it; the rest of the screen is the same in all of them.
 struct SidVisual
 {
@@ -160,11 +163,15 @@ struct SidVisual
    void (*enter)(SidCanvas &);                      // what stays while the view shows
    void (*frame)(const SidState &, SidCanvas &);    // after each frame the player finishes
 };
-enum : uint8_t { LightsView, RollView, ScopeView, StatsView, ViewCount };   // F1, F3, F5, F7
+enum : uint8_t { LightsView, RollView, ScopeView, SpectrumView, StatsView, ViewCount };   // F1, F3, F5, F7, F8
 enum : uint8_t { ViewFirstRow = 8, ViewLastRow = 18, ViewBarRow = 24 };
 static SidState Played;
 static uint8_t View = LightsView;
 static char BenchText[2][41], MachineText[41], KeyText[41];   // the Stats view's lines
+// The time the visuals took after each frame played, per view: feeding the model, sampling,
+// drawing.
+static uint32_t VisFrames[ViewCount], VisMaxArm[ViewCount];
+static uint64_t VisTotalArm[ViewCount];
 static FLASHMEM void SetView(uint8_t view);
 static FLASHMEM void DrawView();
 
@@ -400,10 +407,14 @@ static FLASHMEM bool StartPlayback(uint8_t song0)
    Frames.init(EmptySlot(0), EmptySlot(1), (SidWrite *)WritesAddr, WritesMax);
    FramesReleased = Underruns = Overflows = 0;
    EmuFrames = EmuTotalArm = EmuMaxArm = 0;
+   memset(VisFrames, 0, sizeof VisFrames);
+   memset(VisMaxArm, 0, sizeof VisMaxArm);
+   memset(VisTotalArm, 0, sizeof VisTotalArm);
    SidPlayer::begin(Machine.ntsc() ? NtscClockHz : PalClockHz, sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr),
                     TimingVidTODClks & rvtcNTSC);
    Played.reset(sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr));
    VisScope::Model.reset(Machine.cycle());
+   VisSpectrum::Spectrum.reset(Machine.cycle(), (TimingVidTODClks & rvtcNTSC) ? NtscClockHz : PalClockHz);
    SidPlayer::scanKeys();
    const SidFrame *first = EmulateFrame(), *second = EmulateFrame();
    NextBaseQ16 = (uint64_t)(ARM_DWT_CYCCNT + StartLeadmS * (F_CPU_ACTUAL / 1000)) << 16;
@@ -468,14 +479,19 @@ static FLASHMEM void TogglePause()
 }
 
 // Frees the slots the player is done with and fills them: the emulator stays one frame ahead.
+// The frames the player is done with feed the visuals: SID 1's registers, the model, and while
+// the spectrum shows, its samples up to each write.
 static FLASHMEM void ServicePlayback()
 {
    if (Paused) return;
    bool played = false;
-   VisScope::Model.noiseHeld = View == ScopeView ? 0 : 7;
+   const uint32_t began = ARM_DWT_CYCCNT;
+   const bool sampled = View == SpectrumView;
+   SidSynth &model = VisScope::Model;
+   model.noiseHeld = View == ScopeView || sampled ? 0 : 7;
    for (const uint32_t done = SidPlayer::FramesDone; FramesReleased != done; FramesReleased++)
    {
-      const SidFrame &f = *Frames.front();   // the player is done with it: what the visuals show
+      const SidFrame &f = *Frames.front();
       Played.newFrame();
       for (uint16_t c = 0; c < f.callCount; c++)
       {
@@ -485,14 +501,28 @@ static FLASHMEM void ServicePlayback()
             const BusWrite &w = f.writes[i];
             Played.write(w.addr, w.value);
             const int8_t reg = Played.sid1Reg(w.addr);
-            if (reg >= 0) VisScope::Model.write((uint8_t)reg, w.value, f.startCycle + call.at + w.offset);
+            if (reg < 0) continue;
+            const uint32_t at = f.startCycle + call.at + w.offset;
+            if (sampled) VisSpectrum::Spectrum.sampleTo(model, at);
+            model.write((uint8_t)reg, w.value, at);
+            VisSpectrum::Spectrum.write((uint8_t)reg, w.value);
          }
       }
-      VisScope::Model.run(f.startCycle + Machine.cyclesPerFrame());
+      const uint32_t end = f.startCycle + Machine.cyclesPerFrame();
+      if (sampled) VisSpectrum::Spectrum.sampleTo(model, end);
+      model.run(end);
       Frames.release();
       played = true;
    }
-   if (played) DrawView();
+   if (played)
+   {
+      const uint8_t view = View;
+      DrawView();
+      const uint32_t spent = ARM_DWT_CYCCNT - began;
+      VisFrames[view]++;
+      VisTotalArm[view] += spent;
+      if (spent > VisMaxArm[view]) VisMaxArm[view] = spent;
+   }
    if (Frames.ready() < 2) QueueFrame(EmulateFrame());
 }
 
@@ -517,6 +547,17 @@ static FLASHMEM void ShowPlayStats()
    snprintf(line, sizeof line, "Screen bytes %lu holds %lu raster %lu", (unsigned long)SidPlayer::DispBytes,
             (unsigned long)SidPlayer::DispHolds, (unsigned long)SidPlayer::RasterReads);
    Canvas.line(18, line, 7);
+   // Each picture view's visuals, on rows 11 and 13 between the bench's lines and the key's.
+   for (uint8_t worst = 0; worst < 2; worst++)
+   {
+      int n = snprintf(line, sizeof line, "uS %s F1-F7", worst ? "max" : "avg");
+      for (uint8_t v = 0; v < StatsView && n < (int)sizeof line; v++)
+      {
+         const uint32_t us = worst ? VisMaxArm[v] / perUs : VisFrames[v] ? (uint32_t)(VisTotalArm[v] / VisFrames[v]) / perUs : 0;
+         n += snprintf(line + n, sizeof line - n, "%6lu", (unsigned long)us);
+      }
+      Canvas.line(worst ? 13 : 11, line, 7);
+   }
 }
 
 // ------------------------------------------------------------- capture
@@ -685,6 +726,7 @@ static const SidVisual Views[ViewCount] = {
    {"Lights", VisLights::enter, VisLights::frame},
    {"Roll", VisRoll::enter, VisRoll::frame},
    {"Scope", VisScope::enter, VisScope::frame},
+   {"Spectrum", VisSpectrum::enter, VisSpectrum::frame},
    {"Stats", StatsEnter, StatsFrame},
 };
 
@@ -696,13 +738,14 @@ static FLASHMEM void SetView(uint8_t view)
    for (uint8_t row = ViewFirstRow; row <= ViewLastRow; row++) Canvas.line(row, "", 1);
    Views[view].enter(Canvas);
    Views[view].frame(Played, Canvas);
+   // The picture views, on F1-F7; Stats, for the developer, is on F8 and not listed.
    Canvas.line(ViewBarRow, "", 1);
    uint8_t col = 0;
-   for (uint8_t v = 0; v < ViewCount; v++)
+   for (uint8_t v = 0; v < StatsView; v++)
    {
       char name[16];
       snprintf(name, sizeof name, "F%u %s", 1 + 2 * v, Views[v].name);
-      col += Canvas.text(col, ViewBarRow, name, v == view ? 1 : 11) + 2;
+      col += Canvas.text(col, ViewBarRow, name, v == view ? 1 : 11) + 1;
    }
 }
 
@@ -754,6 +797,9 @@ FLASHMEM void setup()
    Played.reset(0, 0);   // nothing written yet, for a view drawn before any tune plays
    VisScope::Model.reset(0);
    VisScope::init(SidPlotMem{(uint8_t *)PlotAddr, (uint8_t *)PlotAddr + SidPlot::Bytes, (uint8_t *)PlotAddr + 2 * SidPlot::Bytes});
+   float *const spectrum = (float *)SpectrumAddr;
+   VisSpectrum::Spectrum.init(SidSpectrumMem{spectrum, spectrum + SidSpectrum::Size, spectrum + 2 * SidSpectrum::Size,
+                                             spectrum + 3 * SidSpectrum::Size});
    VisRoll::setClock((TimingVidTODClks & rvtcNTSC) ? NtscClockHz : PalClockHz);
    LoadTune();
 
@@ -857,8 +903,9 @@ void loop()
          case 'C': Capture(false); break;
          case 0xC3: Capture(true); break;   // Shift+C: the screen stays on, badlines and all
          case 0x85: case 0x86: case 0x87: case 0x88:   // F1, F3, F5, F7
-            if (keys[i].code - 0x85 < ViewCount) SetView((uint8_t)(keys[i].code - 0x85));
+            SetView((uint8_t)(keys[i].code - 0x85));
             break;
+         case 0x8C: SetView(StatsView); break;   // F8
       }
    }
 }

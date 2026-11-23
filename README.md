@@ -12,9 +12,10 @@ Status: Phases 0-2 are done (emulation checked against siddump over the HVSC
 collection, cycle-scheduled playback, subsong and pause keys, bus capture
 comparison against a real 6510). Phase 3, the visualizations, is under way: F1
 shows the SID's registers as the tune writes them, F3 a piano roll, F5 an
-oscilloscope per voice, F7 the player's own counters. The scope draws a voice on
-combined waveforms as a flat line, as a 6581 outputs them, until the host can
-tell which chip it has. RSID and BASIC tunes are open.
+oscilloscope per voice, F7 a spectrum analyzer, and F8 (Shift+F7) the player's
+own counters. The scope draws a voice on combined waveforms as a flat line, as a
+6581 outputs them, until the host can tell which chip it has; the spectrum's
+filter is an approximation of the chip's. RSID and BASIC tunes are open.
 
 ## Layout
 
