@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: MIT
+//
+// The SID's oscillators and envelopes, as far as its read registers show them: OSC3, the top
+// eight bits of voice 3's waveform output, and ENV3, voice 3's envelope level. The state
+// follows the chip lazily: the oscillators, and each envelope, keep their own time, and a write
+// or a read brings only what it touches up to that cycle, by arithmetic between the events that
+// change it (a sync, a noise clock, an envelope step). The accumulators are always kept; the
+// noise registers and envelopes only of the voices asked for.
+//
+// Combined waveforms read 0, as on a 6581, whose outputs pull each other down to nearly nothing.
+// An 8580's do not, and tunes test for one or the other that way; which chip the machine has is
+// not known here. On the chips, noise combined with another waveform also clears bits of the
+// noise register as it clocks, and they stay cleared until a test-bit reset; the model keeps
+// the register whole. No waveform reads 0.
+// Plain C++17: the native tests compile it too.
+#pragma once
+#include <stdint.h>
+
+struct SidSynth
+{
+   enum : uint8_t { Gate = 0x01, Sync = 0x02, Ring = 0x04, Test = 0x08 };   // control register bits
+   enum : uint8_t { Attack, DecaySustain, Release };
+   enum : uint32_t { NoiseReset = 0x7FFFF8 };
+
+   struct Voice
+   {
+      uint32_t acc;          // the 24-bit phase accumulator
+      uint32_t noise;        // the 23-bit noise shift register, clocked as acc's bit 19 rises
+      uint16_t freq, pw;     // pw: 12 bits
+      uint8_t control, ad, sr;
+      uint8_t state, level;
+      uint8_t expCount, expPeriod;   // decay and release step once every expPeriod rate steps
+      bool holdZero;                 // the level reached 0 and stays until the next gate
+      uint16_t rateCount, ratePeriod;   // the 15-bit rate counter, and the count it steps at
+      uint32_t envAt;                   // the cycle the envelope is at
+   };
+   Voice voice[3];
+   uint32_t oscAt;    // the cycle the oscillators are at
+   uint8_t tracked;   // bit v: voice v's noise register and envelope are kept
+
+   void reset(uint32_t cycle, uint8_t tracked = 7);
+   // A write to register reg ($00-$1F) of the chip on `cycle`. Cycles never go back.
+   void write(uint8_t reg, uint8_t value, uint32_t cycle);
+   // Brings all of it to `cycle`.
+   void run(uint32_t cycle);
+   // Voice v's waveform output, its top eight bits, as the oscillators are now.
+   uint8_t osc(uint8_t v) const;
+   uint8_t osc3(uint32_t cycle) { runOscillators(cycle); return osc(2); }
+   uint8_t env3(uint32_t cycle) { runEnvelope(voice[2], cycle); return voice[2].level; }
+   // The voice whose bit 23 syncs voice v and modulates its triangle.
+   static uint8_t source(uint8_t v) { return (uint8_t)(v == 0 ? 2 : v - 1); }
+   static uint8_t noiseOut(uint32_t noise);
+
+private:
+   void runOscillators(uint32_t cycle);
+   static void runEnvelope(Voice &x, uint32_t cycle);
+   static void stepEnvelope(Voice &x);
+};
