@@ -53,6 +53,10 @@ Stream *CmdChannel = &Serial;
 
 extern "C" uint32_t set_arm_clock(uint32_t frequency);
 
+// The host's own version, bumped by hand as the core's TRVersion is. The core it was built
+// against shows on the Stats view.
+#define SIDHostVersion "0.1.0"   //*VERSION*
+
 __attribute__((used, section(".vmhostid")))
 const VmHostId vmHostId = { VM_HOSTID_MAGIC, VM_ABI, 0, 0, "SIDHost", VM_HOST_CODE_FLOOR };
 
@@ -671,6 +675,7 @@ static FLASHMEM void DrawScreen()
    char line[48];
    Canvas.clear(1);
    Canvas.line(0, "TeensyROM SIDHost", 7);
+   Canvas.text(SidCanvas::Cols - (sizeof("v" SIDHostVersion) - 1), 0, "v" SIDHostVersion, 12);
    const char *name = strrchr(TunePath, '/');
    Canvas.line(2, name ? name + 1 : "(no file)", 15);   // the first 40 characters
    if (TuneLoaded)
@@ -686,8 +691,8 @@ static FLASHMEM void DrawScreen()
       BenchEmulator(BenchText[0], sizeof BenchText[0], BenchText[1], sizeof BenchText[1]);
    }
    else Canvas.line(3, Status, 10);
-   snprintf(MachineText, sizeof MachineText, "Machine: %s %s", (TimingVidTODClks & rvtcC128) ? "C128" : "C64",
-            (TimingVidTODClks & rvtcNTSC) ? "NTSC" : "PAL");
+   snprintf(MachineText, sizeof MachineText, "Machine: %s %s  core " TRVersion TRVersionSuffix,
+            (TimingVidTODClks & rvtcC128) ? "C128" : "C64", (TimingVidTODClks & rvtcNTSC) ? "NTSC" : "PAL");
    Canvas.line(23, "+/- song  Space pause  Mute 123  X menu", 15);
    ShowMutes();
    SetView(View);
