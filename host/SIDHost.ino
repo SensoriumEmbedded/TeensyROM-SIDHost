@@ -97,6 +97,9 @@ enum : uint32_t { CaptureAddr = WritesAddr, CaptureMax = ((uint32_t)VM_FAIL_BASE
 
 enum : uint32_t {
    CaptureSeconds = 60,
+   // A release from 0xFF at rate 0 is 6,804 cycles, after an ADSR delay of up to 32,768: 40.2 mS
+   // on the slower PAL clock.
+   SidResetmS = 45,
 };
 
 enum : uint32_t {
@@ -479,6 +482,21 @@ static FLASHMEM bool SaveCapture(const SidCapHeader &head, char *path, size_t ca
    return false;
 }
 
+// A real SID's oscillators have run since power-on and its envelopes are where the last tune
+// left them; the emulated one starts each voice at phase 0, its noise register reset and its
+// envelope at 0. The test bits give the first two. Every register to 0 then holds them there
+// (frequency 0) and releases at rate 0. Only the rate counters' phase stays unknown: up to a
+// step's worth of an envelope's timing.
+static FLASHMEM bool ResetRealSid()
+{
+   uint8_t test = SidSynth::Test, zeros[0x15] = {};
+   const bool ok = C64Dma(DMA_WRITE, 0xD404, &test, 1, DMA_ADDR_FIXED) && C64Dma(DMA_WRITE, 0xD40B, &test, 1, DMA_ADDR_FIXED) &&
+                   C64Dma(DMA_WRITE, 0xD412, &test, 1, DMA_ADDR_FIXED) &&
+                   C64Dma(DMA_WRITE, 0xD400, zeros, sizeof zeros, DMA_ADDR_INCREMENT);
+   delay(SidResetmS);
+   return ok;
+}
+
 // The current song played by the real 6510, with every SID write logged from the bus
 // (SidCapBus.h): the comparison with the emulator is the harness's --compare. The C64
 // gets the RAM image startNative builds, the same driver the emulator runs, while the
@@ -505,7 +523,7 @@ static FLASHMEM void Capture(bool screenOn)
    uint8_t vector[2] = {(uint8_t)prologue, (uint8_t)(prologue >> 8)}, go = 1;
 
    SetExROMDeassert;   // a tune at $8000-$9FFF reads its own bytes; the stub runs from RAM
-   const bool sent = C64Dma(DMA_WRITE, page, ram + page, 256, DMA_ADDR_INCREMENT) &&
+   const bool sent = ResetRealSid() && C64Dma(DMA_WRITE, page, ram + page, 256, DMA_ADDR_INCREMENT) &&
                      C64Dma(DMA_WRITE, Tune.loadAddr, ram + Tune.loadAddr, Tune.loadEnd - Tune.loadAddr + 1u, DMA_ADDR_INCREMENT) &&
                      C64Dma(DMA_WRITE, 0xFFFA, ram + 0xFFFA, 6, DMA_ADDR_INCREMENT) &&
                      C64Dma(DMA_WRITE, 0x02A6, ram + 0x02A6, 1, DMA_ADDR_INCREMENT) &&

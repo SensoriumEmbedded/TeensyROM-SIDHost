@@ -28,14 +28,15 @@ function harness() {
   if (harnessPath) return harnessPath;
   harnessPath = path.join(dir, 'harness');
   const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', harnessPath,
-    HARNESS_SOURCE, path.join(HOST_DIR, 'SidMachine.cpp')], { encoding: 'utf8' });
+    HARNESS_SOURCE, path.join(HOST_DIR, 'SidMachine.cpp'), path.join(HOST_DIR, 'SidSynth.cpp')], { encoding: 'utf8' });
   assert.equal(built.status, 0, built.stderr);
   return harnessPath;
 }
 
 // A PSID v2 whose init stores the song number and sets the volume, and whose
 // play counts calls into $D400 and echoes the song into $D401.
-function makePsid({ magic = 'PSID', load = 0x1000, loadInHeader = true, speed = 0b10, songs = 2, play = load + 0x10, init = load, kernalExit = false, sid2 = 0 } = {}) {
+// initCode and playCode, up to 16 and 32 bytes, replace the counter's init and play.
+function makePsid({ magic = 'PSID', load = 0x1000, loadInHeader = true, speed = 0b10, songs = 2, play = load + 0x10, init = load, kernalExit = false, sid2 = 0, initCode = null, playCode = null } = {}) {
   const header = Buffer.alloc(0x7C);
   header.write(magic, 0, 'latin1');
   header.writeUInt16BE(sid2 ? 3 : 2, 4);
@@ -66,6 +67,8 @@ function makePsid({ magic = 'PSID', load = 0x1000, loadInHeader = true, speed = 
     0xAD, lo(song), hi(song), 0x8D, 0x01, 0xD4,   // LDA song   STA $D401
     ...(kernalExit ? [0x4C, 0x31, 0xEA] : [0x60]), //  JMP $EA31, as a ripped IRQ handler does, or RTS
   ]).copy(code, 0x10);
+  if (initCode) Buffer.from(initCode).copy(code, 0);
+  if (playCode) Buffer.from(playCode).copy(code, 0x10);
   code[0x30] = 0; code[0x31] = 0;    // song, count
   const prefix = loadInHeader ? Buffer.alloc(0) : Buffer.from([lo(load), hi(load)]);
   const file = path.join(dir, `t${Math.random().toString(36).slice(2)}.sid`);
@@ -336,6 +339,27 @@ test('the visuals see SID 1 as the tune played it', { skip }, () => {
   const ran = spawnSync(exe, { encoding: 'utf8' });
   assert.equal(ran.status, 0, ran.stderr);
   assert.match(ran.stdout, /^PASS: SID state/);
+});
+
+// Init puts voice 3 on a sawtooth at $1000 with attack 0 and sustain 15; play stores OSC3, OSC3
+// through a mirror and ENV3 into registers 0-2, which the rows show. The saw's top byte gains
+// $1000 * 19,656 / $10000 = 1,228.5 a PAL frame, so 204 or 205 a row.
+test('OSC3 and ENV3 reads come from the SID model, or 3 and 0 with --fixed-reads', { skip }, () => {
+  const file = makePsid({
+    speed: 0, songs: 1,
+    initCode: [0xA9, 0x10, 0x8D, 0x0F, 0xD4, 0xA9, 0xF0, 0x8D, 0x14, 0xD4, 0xA9, 0x21, 0x8D, 0x12, 0xD4, 0x60],
+    playCode: [0xAD, 0x1B, 0xD4, 0x8D, 0x00, 0xD4, 0xAD, 0x3B, 0xD4, 0x8D, 0x01, 0xD4, 0xAD, 0x1C, 0xD4, 0x8D, 0x02, 0xD4, 0x60],
+  });
+  const model = run(file, ['-n', '20']);
+  assert.equal(model.status, 0);
+  assert.equal(model.rows.length, 20);
+  for (let i = 1; i < model.rows.length; i++) {
+    assert.ok([204, 205].includes((model.rows[i][0] - model.rows[i - 1][0] + 256) % 256), `row ${i}: ${model.rows[i]}`);
+    assert.ok([0, 1].includes((model.rows[i][1] - model.rows[i][0] + 256) % 256), `row ${i}: mirror ${model.rows[i]}`);
+    assert.equal(model.rows[i][2], 0xFF, `row ${i}: ENV3`);
+  }
+  const fixed = run(file, ['-n', '20', '--fixed-reads']);
+  assert.ok(fixed.rows.every((r) => r[0] === 3 && r[1] === 3 && r[2] === 0), 'with --fixed-reads');
 });
 
 test('a frequency register reads as the note the real chip sounds', { skip }, () => {

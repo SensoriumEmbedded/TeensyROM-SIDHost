@@ -13,7 +13,7 @@ emulated machine and prints one row per play call: the row number and the 25
 SID registers as the tune last wrote them.
 
 ```
-c++ -std=gnu++17 -O2 -I host -o harness tests/sidhost_harness.cpp host/SidMachine.cpp
+c++ -std=gnu++17 -O2 -I host -o harness tests/sidhost_harness.cpp host/SidMachine.cpp host/SidSynth.cpp
 ./harness some.sid -t 60            # 60 s of rows, start song
 ./harness some.sid -a 2 -n 500      # song 3 (0-based), 500 rows
 ./harness some.sid --rows frames    # a row per video frame instead of per play call
@@ -53,6 +53,9 @@ all zero), `overflow` (more writes in a frame than the capture buffer holds),
 [siddump](https://github.com/cadaver/siddump)'s table (frequency, waveform,
 ADSR and pulse per voice; filter cutoff, routing, type and volume), one row per
 play call on both sides; `near` means under 5% of rows differ, `mismatch` more.
+OSC3 and ENV3 read 3 and 0 (`--fixed-reads`) where siddump's do; in the retry
+with `--flat-io` below they read back what the tune wrote to them, as siddump's
+memory does once init has run.
 A mismatch is then retried in ways that tell a reference limitation from an
 emulation defect, and reported under that class instead: `reads-timing` (the
 tune matches once VIC, CIA and SID registers read back their written values,
@@ -103,8 +106,10 @@ how many differ in their writes, how many only in their offsets (with a
 histogram), how often a call inside a play call starts at another offset, and the
 play period on both sides, and prints the first ten differences with both sides.
 
-Differences that are not defects: a tune that reads OSC3 or ENV3 (the emulator
-answers fixed values); a tune that times itself off the raster or a CIA timer,
+Differences that are not defects: a tune that reads OSC3 with combined waveforms
+on an 8580 (the model answers 0, as a 6581 does) or ENV3 to within a
+rate step (the capture resets the real SID's oscillators and envelopes first, but
+cannot set its rate counters); a tune that times itself off the raster or a CIA timer,
 which the prologue starts at raster line $FA on both sides but only to within its
 wait loop's 9 cycles; a tune that reads
 memory before writing it (the KERNAL's leftovers on the C64, zeros in the

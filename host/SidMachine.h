@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "SidFile.h"
+#include "SidSynth.h"
 #include "m6502.h"
 #include "m6526.h"
 
@@ -89,9 +90,9 @@ public:
    }
    uint8_t ram(uint16_t a) const { return mem_.ram[a]; }
 
-   // What reads of the SID's read-only registers answer. Fixed values until the
-   // synthesis model supplies them; siddump answers 3 and 0.
-   uint8_t osc3 = 3, env3 = 0;
+   // Reads of OSC3 and ENV3 answer 3 and 0, as siddump does, instead of the model's
+   // values: for comparing with it. flatIo answers what was written to them instead.
+   bool fixedReads = false;
    // Reads of VIC, CIA and SID registers answer the last value written to them
    // instead of the live chip, which is what a timing-free player such as siddump does.
    // For telling an emulation difference from a reference's limitation; never on
@@ -145,6 +146,7 @@ private:
    uint8_t vicIrq_ = 0;          // $D019 latch bits
 
    uint8_t sid_[0x20]{};
+   SidSynth synth_{};            // SID 1's oscillators and envelopes, for OSC3 and ENV3
    uint8_t ciaImage_[2][16]{};  // last values written to each CIA, for flatIo
    uint8_t portImage_[2] = {0, 0x37};  // $00/$01 as flat memory would hold them, for flatIo
    uint32_t mirrorWrites_ = 0, portReads_ = 0;

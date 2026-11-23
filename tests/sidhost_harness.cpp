@@ -3,7 +3,7 @@
 // loads a .sid, plays it, and prints the SID register image once per row so the
 // output can be checked against siddump's, or every register write with its
 // cycle. Build: c++ -std=gnu++17 -O2 -I host tests/sidhost_harness.cpp
-// host/SidMachine.cpp
+// host/SidMachine.cpp host/SidSynth.cpp
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -27,6 +27,7 @@ static void usage()
       "  --trace       print every SID write as 'cycle addr value' instead of rows\n"
       "  --max-frames <n>     give up after this many frames without the rows arriving (default 4x rows)\n"
       "  --flat-io     VIC and CIA registers read back what was written, like a timing-free reference\n"
+      "  --fixed-reads OSC3 and ENV3 read 3 and 0, as siddump answers, instead of the SID model's values\n"
       "  --io-reads    print every read of $D000-$DFFF and $00/$01 as 'cycle pc addr value', per frame\n"
       "  --zero-regs   enter play with A=X=Y=0, as siddump does (experiment)\n"
       "  --no-fast-idle  tick every cycle of the driver's idle loop (the reference for the fast-forward)\n"
@@ -211,7 +212,7 @@ int main(int argc, char **argv)
 {
    const char *path = nullptr;
    int song = -1, rows = 3000, maxFrames = -1, clock = 0;
-   bool trace = false, rowsPerFrame = false, rowsSet = false, flatIo = false, ioReads = false, zeroRegs = false, fastIdle = true;
+   bool trace = false, rowsPerFrame = false, rowsSet = false, flatIo = false, fixedReads = false, ioReads = false, zeroRegs = false, fastIdle = true;
    bool calls = false, callList = false, native = false, blank = false;
    const char *writeCapPath = nullptr, *comparePath = nullptr;
    long maxGap = -1, maxSpanArg = -1;
@@ -229,6 +230,7 @@ int main(int argc, char **argv)
       else if (a == "--trace") trace = true;
       else if (a == "--max-frames") maxFrames = atoi(next());
       else if (a == "--flat-io") flatIo = true;
+      else if (a == "--fixed-reads") fixedReads = true;
       else if (a == "--io-reads") { ioReads = true; trace = true; }
       else if (a == "--zero-regs") zeroRegs = true;
       else if (a == "--no-fast-idle") fastIdle = false;
@@ -283,6 +285,7 @@ int main(int argc, char **argv)
    if (!m.load(h)) { printf("# unsupported: no free page for the driver\n"); return 3; }
    m.setWriteBuffer(writes.data(), (uint32_t)writes.size());
    m.flatIo = flatIo;
+   m.fixedReads = fixedReads;
    m.zeroRegsAtPlay = zeroRegs;
    m.fastIdle = fastIdle;
    if (ioReads) m.setReadLog(reads.data(), (uint32_t)reads.size());

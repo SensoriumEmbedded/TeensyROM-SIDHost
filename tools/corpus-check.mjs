@@ -45,7 +45,8 @@ const jobs = Number(option('--jobs', Math.max(1, Math.min(8, os.cpus().length - 
 const explain = option('--explain', null);
 if (explain && !siddump) { console.error('--explain compares with siddump, so it needs --siddump <exe>'); process.exit(2); }
 // Extra harness options, for experiments: --harness-arg --ntsc --harness-arg --flat-io
-const harnessArgs = args.flatMap((a, i) => (a === '--harness-arg' ? [args[i + 1]] : []));
+// siddump answers OSC3 and ENV3 reads with 3 and 0, so the emulation does too here.
+const harnessArgs = ['--fixed-reads', ...args.flatMap((a, i) => (a === '--harness-arg' ? [args[i + 1]] : []))];
 const compiler = process.env.CXX ?? 'c++';
 
 function buildHarness() {
@@ -54,7 +55,7 @@ function buildHarness() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sidhost-'));
   const exe = path.join(dir, process.platform === 'win32' ? 'harness.exe' : 'harness');
   const built = spawnSync(compiler, ['-std=gnu++17', '-O2', '-I', path.join(root, 'host'), '-o', exe,
-    path.join(root, 'tests/sidhost_harness.cpp'), path.join(root, 'host/SidMachine.cpp')],
+    path.join(root, 'tests/sidhost_harness.cpp'), path.join(root, 'host/SidMachine.cpp'), path.join(root, 'host/SidSynth.cpp')],
     { encoding: 'utf8', windowsHide: true });
   if (built.status !== 0) { console.error(built.stderr); process.exit(1); }
   return exe;
@@ -192,7 +193,7 @@ async function checkOne(harness, file) {
       result.status = c.bad * 20 < c.compared ? 'near' : 'mismatch';
       // siddump has no clock: VIC and CIA registers read back what was written. A
       // tune that matches once the emulation answers the same way differs only there.
-      const flat = parseHarness((await runAsync(harness, [file, '-a', String(song), '-t', String(seconds), '--flat-io'])).stdout);
+      const flat = parseHarness((await runAsync(harness, [file, '-a', String(song), '-t', String(seconds), ...harnessArgs, '--flat-io'])).stdout);
       const cf = compare(flat.rows, rows);
       // A tune whose init enables interrupts gets its first play call before init has
       // finished, which a reference calling init to completion cannot show: the rows

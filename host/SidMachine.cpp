@@ -190,6 +190,7 @@ FLASHMEM void SidMachine::begin(uint8_t song0)
    rasterCmp_ = 0;
    vicIrq_ = 0;
    cycle_ = 0;
+   synth_.reset(0, 1 << 2);   // OSC3 and ENV3 show voice 3 alone
    playCalls_ = 0;
    skipped_ = 0;
    clearWrites();
@@ -321,8 +322,8 @@ SID_HOT uint8_t SidMachine::ioRead(uint16_t a)
       const uint8_t reg = a & 0x1F;
       if (inSid(sid2_, a) || inSid(sid3_, a)) return 0;  // no image kept for the extra chips yet
       if (flatIo) return sid_[reg];                     // the read-only registers too: what a flat memory answers
-      if (reg == 0x1B) return osc3;
-      if (reg == 0x1C) return env3;
+      if (reg == 0x1B) return fixedReads ? 3 : synth_.osc3(cycle_);
+      if (reg == 0x1C) return fixedReads ? 0 : synth_.env3(cycle_);
       return sid_[reg];
    }
    if (a < 0xDC00) return mem_.color[a & 0x3FF] & 0x0F;
@@ -354,7 +355,12 @@ SID_HOT void SidMachine::ioWrite(uint16_t a, uint8_t v)
    if (a < 0xD800)
    {
       // The SID answers every $20 bytes of $D400-$D7FF; tunes do write through the mirrors.
-      if (!inSid(sid2_, a) && !inSid(sid3_, a)) { sid_[a & 0x1F] = v; if (a >= 0xD420) mirrorWrites_++; }
+      if (!inSid(sid2_, a) && !inSid(sid3_, a))
+      {
+         sid_[a & 0x1F] = v;
+         synth_.write(a & 0x1F, v, cycle_);
+         if (a >= 0xD420) mirrorWrites_++;
+      }
       record(a, v);
       return;
    }
