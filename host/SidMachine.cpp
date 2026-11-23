@@ -12,7 +12,8 @@
 #define CHIPS_IMPL
 #define CHIPS_ASSERT(c) ((void)0)
 #include "SidMachine.h"
-// On the Teensy, code lands in ITCM unless marked; the cold start runs from flash.
+// On the Teensy, code lands in ITCM unless marked; the setup for a tune and a song runs from
+// flash.
 #if defined(ARDUINO) && defined(__IMXRT1062__)
 #include <Arduino.h>
 #else
@@ -25,7 +26,7 @@
 
 // ------------------------------------------------------------------ setup
 
-void SidMachine::init(const SidMachineMem &mem, bool ntsc)
+FLASHMEM void SidMachine::init(const SidMachineMem &mem, bool ntsc)
 {
    mem_ = mem;
    ntsc_ = ntsc;
@@ -45,7 +46,7 @@ uint8_t SidMachine::bankFor(uint16_t addr)
    return 0x34;
 }
 
-bool SidMachine::load(const SidHeader &h)
+FLASHMEM bool SidMachine::load(const SidHeader &h)
 {
    tune_ = h;
    loaded_ = false;
@@ -78,7 +79,7 @@ bool SidMachine::load(const SidHeader &h)
 // JMP $EA31 or $EA81 instead of RTS; while the driver is inside play, that exit
 // drops the JSR return address and continues in the driver, so its own frame
 // unwinds. Outside play (a tune running its own IRQ) it is the plain KERNAL exit.
-void SidMachine::buildRoms()
+FLASHMEM void SidMachine::buildRoms()
 {
    memset(mem_.kernal, 0x60, 0x2000);
    memset(mem_.basic, 0x60, 0x2000);
@@ -119,7 +120,7 @@ void SidMachine::buildRoms()
 //
 // $01 is left where init put it: a tune that banks the KERNAL out to use $FFFE
 // expects that to stick, and the RAM copies of the vectors cover that case.
-void SidMachine::installDriver(uint8_t song0)
+FLASHMEM void SidMachine::installDriver(uint8_t song0)
 {
    const uint16_t base = (uint16_t)(driverPage_ << 8);
    inPlayAddr_ = (uint16_t)(base + 0xFF);

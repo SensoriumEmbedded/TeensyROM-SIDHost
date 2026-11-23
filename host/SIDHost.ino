@@ -849,9 +849,8 @@ FLASHMEM void setup()
 
 // ---------------------------------------------------------------- loop
 
-// A key as GETIN would have returned it. noinline: loop() runs from ITCM, and what the compiler
-// folds into it lands there too.
-static FLASHMEM __attribute__((noinline)) void HandleKey(uint8_t code)
+// A key as GETIN would have returned it.
+static FLASHMEM void HandleKey(uint8_t code)
 {
    switch (code)
    {
@@ -869,7 +868,8 @@ static FLASHMEM __attribute__((noinline)) void HandleKey(uint8_t code)
    }
 }
 
-void loop()
+// Thread mode, like setup(): from flash, and so is whatever the compiler folds into it.
+FLASHMEM void loop()
 {
    FollowVideoStd();
    if (BtnPressed) ReturnToMenu(ExitButton);
