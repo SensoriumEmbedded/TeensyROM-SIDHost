@@ -22,6 +22,8 @@ struct SidState
    // One write as the player put it on the bus: SID 1 at $D400 or any of its mirrors up to
    // $D7FF. The read-only registers and other chips are not SID 1's to keep.
    void write(uint16_t addr, uint8_t value);
+   // The SID 1 register `addr` writes, as write() takes it, or -1 if it is not one.
+   int8_t sid1Reg(uint16_t addr) const;
    // A frame begins: every register ages a frame. Call it before the frame's writes.
    void newFrame();
 

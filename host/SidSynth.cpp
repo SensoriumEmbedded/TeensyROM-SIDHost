@@ -28,6 +28,7 @@ FLASHMEM void SidSynth::reset(uint32_t cycle, uint8_t trackedVoices)
    }
    oscAt = cycle;
    tracked = trackedVoices;
+   noiseHeld = 0;
 }
 
 // Tunes write most registers again with the value they hold, and change waveforms far more
@@ -152,9 +153,9 @@ FLASHMEM void SidSynth::runOscillators(uint32_t cycle)
          Voice &x = voice[v];
          if (x.control & Test) continue;
          const uint64_t end = (uint64_t)x.acc + (uint64_t)span * x.freq;
-         if (tracked & (1 << v))
+         if (tracked & ~noiseHeld & (1 << v))
             for (uint64_t clocks = ((end + 0x80000) >> 20) - ((x.acc + 0x80000) >> 20); clocks; clocks--)
-               x.noise = ((x.noise << 1) | (((x.noise >> 22) ^ (x.noise >> 17)) & 1)) & 0x7FFFFF;
+               x.noise = clockNoise(x.noise);
          x.acc = (uint32_t)end & 0xFFFFFF;
       }
       // A source that is being synced itself on the same cycle syncs nothing.

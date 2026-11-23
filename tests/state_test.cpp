@@ -44,6 +44,9 @@ int main()
    two.write(0xD440, 0x77);   // a mirror of SID 1
    two.write(0xDE00, 0x55);
    assert(two.regs[0] == 0x77 && two.age[0] == 0);
+   // The register a write reaches, as the scope's model is fed: the same rules.
+   assert(two.sid1Reg(0xD440) == 0 && two.sid1Reg(0xD458) == 0x18 && two.sid1Reg(0xD420) == -1);
+   assert(two.sid1Reg(0xD419) == -1 && two.sid1Reg(0xDE00) == -1 && s.sid1Reg(0xD7F2) == 0x12);
 
    // Ages stop short of Never, so a register written once never reads as unwritten.
    for (int i = 0; i < 400; i++) s.newFrame();

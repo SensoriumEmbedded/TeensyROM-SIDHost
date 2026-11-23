@@ -45,6 +45,7 @@ Stream *CmdChannel = &Serial;
 #include "SidState.h"
 #include "VisLights.h"
 #include "VisRoll.h"
+#include "VisScope.h"
 #include "SidCapBus.h"
 #include "SIDHostStub.bin.h"
 
@@ -78,11 +79,13 @@ enum : uint32_t {
    FileAddr     = EmuColorAddr + 0x400,     // the .sid file: header, load address, 64 KB of data
    FileMax      = 0x7C + 2 + 0x10000,
    // The screen: the canvas's two planes, what was sent of each, and the stage the spans point
-   // into. Below CaptureAddr, so a capture leaves it alone.
+   // into; the scope's cells, what was sent of them, and their stage. Below CaptureAddr, so a
+   // capture leaves it alone.
    CanvasAddr   = (FileAddr + FileMax + 31) & ~31u,
    SpansAddr    = CanvasAddr + 6 * SidCanvas::Cells,
    SpansMax     = 256,                      // per show(); a full redraw is 50, the rest wait a turn
-   WritesAddr   = (SpansAddr + SpansMax * sizeof(SidSpan) + 31) & ~31u,
+   PlotAddr     = SpansAddr + SpansMax * sizeof(SidSpan),
+   WritesAddr   = (PlotAddr + 3 * SidPlot::Bytes + 31) & ~31u,
    WritesMax    = 4096,                     // one frame's writes, before they are cut into calls
    SlotCallsMax  = 1024,                    // per frame slot; the HVSC corpus peaks at 258 calls and 419 writes a frame
    SlotWritesMax = WritesMax,
@@ -136,6 +139,12 @@ static uint64_t EmuTotalArm;
 static SidCanvas Canvas;
 static SidSpan *const Spans = (SidSpan *)SpansAddr;
 static uint16_t ShownCount;       // spans handed to the player by the last show(), 0 if none
+// Where each part of the last show's spans starts in Spans, and how many it has.
+static struct { uint16_t canvasAt, canvasCount, plotAt, plotCount; int16_t charsetAt; } Shown;
+// $D018: the screen at $0400 with the ROM's characters for the text views, or with the RAM
+// copy the stub made for the scope's cells. 0 while what the VIC has is unknown.
+enum : uint8_t { CharsetRom = 0x14, CharsetRam = 0x18 };
+static uint8_t CharsetSent, CharsetWanted;
 static uint32_t ResetReleasedmS, LastPollmS, LastStatsmS, LastShowmS;
 static bool StubReady;
 static char CaptureNote[41];      // what the last capture did, shown once the stub is back
@@ -151,7 +160,7 @@ struct SidVisual
    void (*enter)(SidCanvas &);                      // what stays while the view shows
    void (*frame)(const SidState &, SidCanvas &);    // after each frame the player finishes
 };
-enum : uint8_t { LightsView, RollView, StatsView, ViewCount };   // F1, F3, F5
+enum : uint8_t { LightsView, RollView, ScopeView, StatsView, ViewCount };   // F1, F3, F5, F7
 enum : uint8_t { ViewFirstRow = 8, ViewLastRow = 18, ViewBarRow = 24 };
 static SidState Played;
 static uint8_t View = LightsView;
@@ -207,7 +216,42 @@ static FLASHMEM uint32_t StubSilentDetail(uint8_t ready)
    return ExitStubSilent | (uint32_t)cra << 8 | (uint32_t)ready << 16 | reset << 24;
 }
 
-// What changed on the canvas, to the C64. While a tune plays, the player writes it with the
+// What changed on the screen, as spans: the canvas's, the scope's cells while it shows, and
+// $D018 when the view needs the other character set. The switch to the ROM's goes first, so no
+// text view's code shows a scope cell; the switch to the RAM's goes last, and only in a show the
+// cells' diff was not cut short in (a diff that fills its room exactly waits a show too).
+static FLASHMEM uint16_t GatherSpans()
+{
+   uint16_t n = 0;
+   CharsetWanted = View == ScopeView ? CharsetRam : CharsetRom;
+   const bool flip = CharsetWanted != CharsetSent;
+   Shown.charsetAt = -1;
+   if (flip && CharsetWanted == CharsetRom) { Shown.charsetAt = (int16_t)n; Spans[n++] = {0xD018, 1, &CharsetWanted}; }
+   Shown.canvasAt = n;
+   Shown.canvasCount = (uint16_t)Canvas.diff(Spans + n, SpansMax - n - 1);
+   n += Shown.canvasCount;
+   Shown.plotAt = n;
+   const uint16_t room = SpansMax - n - 1;
+   Shown.plotCount = View == ScopeView ? (uint16_t)VisScope::Plot.diff(Spans + n, room) : 0;
+   n += Shown.plotCount;
+   if (flip && CharsetWanted == CharsetRam && Shown.plotCount < room)
+   {
+      Shown.charsetAt = (int16_t)n;
+      Spans[n++] = {0xD018, 1, &CharsetWanted};
+   }
+   return n;
+}
+
+// Records the first `done` spans GatherSpans made as on the C64.
+static FLASHMEM void SpansSent(uint16_t done)
+{
+   const auto part = [done](uint16_t at, uint16_t count) { return done <= at ? 0 : (done - at < count ? done - at : count); };
+   Canvas.sent(Spans + Shown.canvasAt, part(Shown.canvasAt, Shown.canvasCount));
+   VisScope::Plot.sent(Spans + Shown.plotAt, part(Shown.plotAt, Shown.plotCount));
+   if (Shown.charsetAt >= 0 && done > Shown.charsetAt) CharsetSent = CharsetWanted;
+}
+
+// What changed on the screen, to the C64. While a tune plays, the player writes it with the
 // beam outside the text; the spans it finished are recorded once it is done with them, and a
 // show it was stopped in is found again by the next diff. Otherwise the transfers are made here.
 static FLASHMEM void ShowCanvas()
@@ -215,16 +259,16 @@ static FLASHMEM void ShowCanvas()
    if (Playing)
    {
       if (SidPlayer::DispPending) return;
-      if (ShownCount && SidPlayer::DispIndex == ShownCount) Canvas.sent(Spans, ShownCount);
-      ShownCount = (uint16_t)Canvas.diff(Spans, SpansMax);
+      if (ShownCount && SidPlayer::DispIndex == ShownCount) SpansSent(ShownCount);
+      ShownCount = GatherSpans();
       SidPlayer::show(Spans, ShownCount);
       return;
    }
    ShownCount = 0;
-   const size_t n = Canvas.diff(Spans, SpansMax);
-   size_t done = 0;
+   const uint16_t n = GatherSpans();
+   uint16_t done = 0;
    while (done < n && C64Dma(DMA_WRITE, Spans[done].addr, (uint8_t *)Spans[done].data, Spans[done].len, DMA_ADDR_INCREMENT)) done++;
-   Canvas.sent(Spans, done);
+   SpansSent(done);
 }
 
 // ------------------------------------------------------------- the tune
@@ -359,6 +403,7 @@ static FLASHMEM bool StartPlayback(uint8_t song0)
    SidPlayer::begin(Machine.ntsc() ? NtscClockHz : PalClockHz, sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr),
                     TimingVidTODClks & rvtcNTSC);
    Played.reset(sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr));
+   VisScope::Model.reset(Machine.cycle());
    SidPlayer::scanKeys();
    const SidFrame *first = EmulateFrame(), *second = EmulateFrame();
    NextBaseQ16 = (uint64_t)(ARM_DWT_CYCCNT + StartLeadmS * (F_CPU_ACTUAL / 1000)) << 16;
@@ -427,11 +472,23 @@ static FLASHMEM void ServicePlayback()
 {
    if (Paused) return;
    bool played = false;
+   VisScope::Model.noiseHeld = View == ScopeView ? 0 : 7;
    for (const uint32_t done = SidPlayer::FramesDone; FramesReleased != done; FramesReleased++)
    {
       const SidFrame &f = *Frames.front();   // the player is done with it: what the visuals show
       Played.newFrame();
-      for (uint16_t i = 0; i < f.writeCount; i++) Played.write(f.writes[i].addr, f.writes[i].value);
+      for (uint16_t c = 0; c < f.callCount; c++)
+      {
+         const SidCall &call = f.calls[c];
+         for (uint16_t i = call.first; i < call.first + call.count; i++)
+         {
+            const BusWrite &w = f.writes[i];
+            Played.write(w.addr, w.value);
+            const int8_t reg = Played.sid1Reg(w.addr);
+            if (reg >= 0) VisScope::Model.write((uint8_t)reg, w.value, f.startCycle + call.at + w.offset);
+         }
+      }
+      VisScope::Model.run(f.startCycle + Machine.cyclesPerFrame());
       Frames.release();
       played = true;
    }
@@ -520,10 +577,12 @@ static FLASHMEM void Capture(bool screenOn)
    const uint16_t prologue = Machine.startNative(song, !screenOn);
    uint8_t *ram = (uint8_t *)EmuRamAddr;
    const uint16_t page = (uint16_t)(Machine.driverPage() << 8);
-   uint8_t vector[2] = {(uint8_t)prologue, (uint8_t)(prologue >> 8)}, go = 1;
+   uint8_t vector[2] = {(uint8_t)prologue, (uint8_t)(prologue >> 8)}, go = 1, charset = CharsetRom;
 
    SetExROMDeassert;   // a tune at $8000-$9FFF reads its own bytes; the stub runs from RAM
-   const bool sent = ResetRealSid() && C64Dma(DMA_WRITE, page, ram + page, 256, DMA_ADDR_INCREMENT) &&
+   // The ROM's characters first: a tune may load over the RAM copy at $2000 the scope shows.
+   const bool sent = C64Dma(DMA_WRITE, 0xD018, &charset, 1, DMA_ADDR_FIXED) && ResetRealSid() &&
+                     C64Dma(DMA_WRITE, page, ram + page, 256, DMA_ADDR_INCREMENT) &&
                      C64Dma(DMA_WRITE, Tune.loadAddr, ram + Tune.loadAddr, Tune.loadEnd - Tune.loadAddr + 1u, DMA_ADDR_INCREMENT) &&
                      C64Dma(DMA_WRITE, 0xFFFA, ram + 0xFFFA, 6, DMA_ADDR_INCREMENT) &&
                      C64Dma(DMA_WRITE, 0x02A6, ram + 0x02A6, 1, DMA_ADDR_INCREMENT) &&
@@ -625,6 +684,7 @@ static FLASHMEM void StatsFrame(const SidState &, SidCanvas &) {}   // the count
 static const SidVisual Views[ViewCount] = {
    {"Lights", VisLights::enter, VisLights::frame},
    {"Roll", VisRoll::enter, VisRoll::frame},
+   {"Scope", VisScope::enter, VisScope::frame},
    {"Stats", StatsEnter, StatsFrame},
 };
 
@@ -648,7 +708,7 @@ static FLASHMEM void SetView(uint8_t view)
 
 // --------------------------------------------------------------- setup
 
-void setup()
+FLASHMEM void setup()
 {
    set_arm_clock(816000000);   // as the stock host: slight overclock, no cooling required
    SetLEDOn;
@@ -692,6 +752,8 @@ void setup()
    Canvas.init(SidCanvasMem{(uint8_t *)CanvasAddr, (uint8_t *)CanvasAddr + SidCanvas::Cells, (uint8_t *)CanvasAddr + 2 * SidCanvas::Cells,
                              (uint8_t *)CanvasAddr + 3 * SidCanvas::Cells, (uint8_t *)CanvasAddr + 4 * SidCanvas::Cells}, 1);
    Played.reset(0, 0);   // nothing written yet, for a view drawn before any tune plays
+   VisScope::Model.reset(0);
+   VisScope::init(SidPlotMem{(uint8_t *)PlotAddr, (uint8_t *)PlotAddr + SidPlot::Bytes, (uint8_t *)PlotAddr + 2 * SidPlot::Bytes});
    VisRoll::setClock((TimingVidTODClks & rvtcNTSC) ? NtscClockHz : PalClockHz);
    LoadTune();
 
@@ -753,6 +815,8 @@ void loop()
       StubReady = true;
       memset(LastKeys, 0xFF, sizeof LastKeys);
       Canvas.invalidate();   // the KERNAL cleared the screen after the reset
+      VisScope::Plot.invalidate();   // the stub copied the ROM's characters over the cells
+      CharsetSent = 0;
       DrawScreen();
       if (CaptureNote[0]) Canvas.line(21, CaptureNote, 13);
       if (TuneLoaded)

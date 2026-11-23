@@ -7,11 +7,11 @@
 #include <stdio.h>
 #include "SidCanvas.h"
 #include "SidState.h"
+#include "VisColors.h"
 
 namespace VisLights
 {
    enum : uint8_t { Head = 8, Voice1 = 9, FilterRow = 13, Bar1 = 15, Levels = 18, LightCol = 33 };
-   static const uint8_t VoiceColor[3] = {3, 13, 10};   // cyan, light green, light red
 
    static FLASHMEM uint8_t lightColor(uint8_t age)
    {
@@ -54,8 +54,8 @@ namespace VisLights
       for (uint8_t v = 0; v < 3; v++)
       {
          char label[3] = {'V', (char)('1' + v), 0};
-         c.text(0, Voice1 + v, label, VoiceColor[v]);
-         c.text(0, Bar1 + v, label, VoiceColor[v]);
+         c.text(0, Voice1 + v, label, VisColors::Voice[v]);
+         c.text(0, Bar1 + v, label, VisColors::Voice[v]);
       }
       c.text(0, Levels, "Cut", 12);
       c.text(21, Levels, "Vol", 12);
@@ -71,7 +71,7 @@ namespace VisLights
                   s.attackDecay(v), s.sustainRelease(v), f);
          c.text(3, Voice1 + v, line, 1, 29);
          for (uint8_t r = 0; r < 7; r++) c.put(LightCol + r, Voice1 + v, SidCanvas::Solid, lightColor(s.age[v * 7 + r]));
-         c.bar(3, Bar1 + v, 37, pitchLevel(s.freq(v)), 40, s.gate(v) ? VoiceColor[v] : 12, 11);
+         c.bar(3, Bar1 + v, 37, pitchLevel(s.freq(v)), 40, VisColors::voice(v, s.gate(v)), 11);
       }
       const uint8_t in = s.filtered(), mode = s.mode();
       snprintf(line, sizeof line, "Cut %03X Res %X In %c%c%c%c %c%c%c%c Vol %X", s.cutoff(), s.resonance(),

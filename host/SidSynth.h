@@ -37,6 +37,7 @@ struct SidSynth
    Voice voice[3];
    uint32_t oscAt;    // the cycle the oscillators are at
    uint8_t tracked;   // bit v: voice v's noise register and envelope are kept
+   uint8_t noiseHeld; // bit v: voice v's noise register stays where it is while nothing reads it; reset clears it
 
    void reset(uint32_t cycle, uint8_t tracked = 7);
    // A write to register reg ($00-$1F) of the chip on `cycle`. Cycles never go back.
@@ -50,6 +51,8 @@ struct SidSynth
    // The voice whose bit 23 syncs voice v and modulates its triangle.
    static uint8_t source(uint8_t v) { return (uint8_t)(v == 0 ? 2 : v - 1); }
    static uint8_t noiseOut(uint32_t noise);
+   // The noise register one clock on.
+   static uint32_t clockNoise(uint32_t n) { return ((n << 1) | (((n >> 22) ^ (n >> 17)) & 1)) & 0x7FFFFF; }
 
 private:
    void runOscillators(uint32_t cycle);

@@ -9,6 +9,7 @@
 #include "SidCanvas.h"
 #include "SidNotes.h"
 #include "SidState.h"
+#include "VisColors.h"
 
 namespace VisRoll
 {
@@ -17,7 +18,6 @@ namespace VisRoll
    enum : uint8_t { Low = 24, High = 103 };         // C1 and G7, MIDI numbering
    enum : uint8_t { None, Tone, Noise };
    enum : uint8_t { LeftHalf = 0x61, RightHalf = 0xE1, Less = 0x3C, More = 0x3E };   // screen codes
-   static const uint8_t VoiceColor[3] = {3, 13, 10};   // as the Lights view's
 
    struct Mark { uint8_t note, kind; };
    static Mark History[Rows][3];   // a ring: Newest is the latest step
@@ -51,7 +51,7 @@ namespace VisRoll
       {
          const Mark m = marks[v];
          if (m.kind == None) continue;
-         const uint8_t color = m.kind == Tone ? VoiceColor[v] : 11;
+         const uint8_t color = m.kind == Tone ? VisColors::Voice[v] : 11;
          // Out of range: a marker at the edge, where no note in range is drawn already.
          if (m.note < Low || m.note > High)
          {
@@ -105,7 +105,7 @@ namespace VisRoll
          char name[4] = "---";
          if (s.freq(v)) SidNotes::name(Notes.note(s.freq(v)), name);
          snprintf(line, sizeof line, "V%u", (unsigned)(v + 1));
-         c.text((uint8_t)(v * 13), Names, line, VoiceColor[v], 3);
+         c.text((uint8_t)(v * 13), Names, line, VisColors::Voice[v], 3);
          c.text((uint8_t)(v * 13 + 3), Names, m.kind == Noise ? "noise" : name, m.kind == Tone ? 1 : 11, 9);
       }
    }
