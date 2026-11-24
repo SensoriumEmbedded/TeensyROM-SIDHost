@@ -392,6 +392,16 @@ test('a muted voice sounds nothing on the chip while the visuals keep what the t
   assert.match(ran.stdout, /^PASS: mute/);
 });
 
+test('playback speed steps as the menu player does and retimes the calls, not the writes in them', { skip }, () => {
+  const exe = path.join(dir, 'speed');
+  const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
+    path.join(import.meta.dirname, 'speed_test.cpp'), path.join(HOST_DIR, 'SidSpeed.cpp')], { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const ran = spawnSync(exe, { encoding: 'utf8' });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^PASS: speed/);
+});
+
 test('the spectrum puts each tone in its band at its level, through the filter and volume', { skip }, () => {
   const exe = path.join(dir, 'spectrum');
   const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,

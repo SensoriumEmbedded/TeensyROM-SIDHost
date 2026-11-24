@@ -44,6 +44,7 @@ Stream *CmdChannel = &Serial;
 #include "SidBus.h"
 #include "SidState.h"
 #include "SidMute.h"
+#include "SidSpeed.h"
 #include "VisLights.h"
 #include "VisRoll.h"
 #include "VisScope.h"
@@ -169,9 +170,10 @@ struct SidVisual
    void (*frame)(const SidState &, SidCanvas &);    // after each frame the player finishes
 };
 enum : uint8_t { LightsView, RollView, ScopeView, SpectrumView, StatsView, ViewCount };   // F1, F3, F5, F7, F8
-enum : uint8_t { ViewFirstRow = 8, ViewLastRow = 18, ViewBarRow = 24, MuteDigitsCol = 28 };   // the help row's 123
+enum : uint8_t { ViewFirstRow = 8, ViewLastRow = 18, ViewBarRow = 24, MuteDigitsCol = 28, SpeedRow = 20 };   // the help row's 123
 static SidState Played;
 static SidMute Mute;   // silences Played.muted's voices on the chip
+static SidSpeed Speed;   // the playback speed, as the menu's SID player sets it; normal at each launch
 static uint8_t View = LightsView;
 static char BenchText[2][41], MachineText[41], KeyText[41];   // the Stats view's lines
 // The time the visuals took after each frame played, per view: feeding the model, sampling,
@@ -181,6 +183,7 @@ static uint64_t VisTotalArm[ViewCount];
 static FLASHMEM void SetView(uint8_t view);
 static FLASHMEM void DrawView();
 static FLASHMEM void ShowMutes();
+static FLASHMEM void ShowSpeed();
 
 // ------------------------------------------------------------- the way back
 
@@ -317,6 +320,7 @@ static FLASHMEM bool TimeFrames(const SidMachineMem &mem, uint32_t &avg, uint32_
 {
    Machine.init(mem, Tune.clock == 2);
    if (!Machine.load(Tune)) return false;
+   Machine.recordMarker = false;   // as at launch, whatever playback left it at
    Machine.setWriteBuffer((SidWrite *)WritesAddr, WritesMax);
    const uint32_t perUs = F_CPU_ACTUAL / 1000000;
    const uint32_t start = ARM_DWT_CYCCNT;
@@ -381,7 +385,7 @@ static FLASHMEM void QueueFrame(const SidFrame *f)
       Underruns++;
       NextBaseQ16 = (uint64_t)base << 16;
    }
-   NextBaseQ16 += (uint64_t)Machine.cyclesPerFrame() * SidPlayer::ArmPerCycleQ16;
+   NextBaseQ16 += ((uint64_t)Machine.cyclesPerFrame() * SidPlayer::ArmPerCycleQ16 * Speed.inverse) >> 16;
 }
 
 static FLASHMEM const SidFrame *EmulateFrame()
@@ -389,7 +393,8 @@ static FLASHMEM const SidFrame *EmulateFrame()
    const uint32_t t = ARM_DWT_CYCCNT;
    SidFrame *f = Frames.produce(Machine);
    const uint32_t spent = ARM_DWT_CYCCNT - t;
-   Mute.apply(*f, Played, Machine.cyclesPerFrame());
+   Mute.apply(*f, Played, Machine.cyclesPerFrame());   // before the calls are retimed: it works in the frame's own cycles
+   Speed.retime(*f);
    EmuFrames++;
    EmuTotalArm += spent;
    if (spent > EmuMaxArm) EmuMaxArm = spent;
@@ -411,8 +416,10 @@ static FLASHMEM bool StartPlayback(uint8_t song0)
    Paused = false;
    Machine.init(EmuMem(), Tune.clock == 2);
    if (!Machine.load(Tune)) return false;
+   Machine.recordMarker = true;   // where each play call returns: the speed retimes by them
    Machine.start(song0);
    Frames.init(EmptySlot(0), EmptySlot(1), (SidWrite *)WritesAddr, WritesMax);
+   Frames.marker = SidMachine::DRIVER_MARKER;   // and they stay off the bus
    FramesReleased = Underruns = Overflows = 0;
    EmuFrames = EmuTotalArm = EmuMaxArm = 0;
    memset(VisFrames, 0, sizeof VisFrames);
@@ -511,7 +518,7 @@ static FLASHMEM void ServicePlayback()
             Played.write(w.addr, w.played);
             const int8_t reg = Played.sid1Reg(w.addr);
             if (reg < 0) continue;
-            const uint32_t at = f.startCycle + call.at + w.offset;
+            const uint32_t at = f.startCycle + call.frameAt + w.offset;
             if (sampled) VisSpectrum::Spectrum.sampleTo(model, at);
             model.write((uint8_t)reg, w.played, at);
             VisSpectrum::Spectrum.write((uint8_t)reg, w.played);
@@ -695,6 +702,7 @@ static FLASHMEM void DrawScreen()
             (TimingVidTODClks & rvtcC128) ? "C128" : "C64", (TimingVidTODClks & rvtcNTSC) ? "NTSC" : "PAL");
    Canvas.line(23, "+/- song  Space pause  Mute 123  X menu", 15);
    ShowMutes();
+   ShowSpeed();
    SetView(View);
 }
 
@@ -721,6 +729,21 @@ static FLASHMEM void ShowMutes()
       const bool muted = Played.muted & (1 << v);
       Canvas.put((uint8_t)(MuteDigitsCol + v), 23, SidCanvas::screenCode(muted ? 'x' : (char)('1' + v)), muted ? 11 : 15);
    }
+}
+
+// The speed line, as the menu's SID player prints its speed and its control type, with the keys.
+static FLASHMEM void ShowSpeed()
+{
+   char line[41], speed[16];
+   Speed.text(speed, sizeof speed);
+   snprintf(line, sizeof line, "Speed %s  (CRSR, L, D)", speed);
+   Canvas.line(SpeedRow, line, Speed.rate == SidSpeed::Unit ? 15 : 1);
+}
+
+// A speed key, from the next frame emulated. A speed the menu's player would refuse changes nothing.
+static FLASHMEM void ChangeSpeed(SidSpeed::Change c)
+{
+   if (TuneLoaded && Speed.change(c, Machine.cyclesPerFrame())) ShowSpeed();
 }
 
 // Voice v of SID 1 silent on the chip, or back, from the next frame emulated; the views mark it
@@ -864,6 +887,13 @@ static FLASHMEM void HandleKey(uint8_t code)
          SetView((uint8_t)(code - 0x85));
          break;
       case 0x8C: SetView(StatsView); break;   // F8
+      // Speed, on the menu's SID player's keys.
+      case 0x1D: ChangeSpeed(SidSpeed::IncMinor); break;   // CRSR right
+      case 0x9D: ChangeSpeed(SidSpeed::DecMinor); break;   // CRSR left
+      case 0x91: ChangeSpeed(SidSpeed::IncMajor); break;   // CRSR up
+      case 0x11: ChangeSpeed(SidSpeed::DecMajor); break;   // CRSR down
+      case 'L': ChangeSpeed(SidSpeed::ToggleLog); break;
+      case 'D': ChangeSpeed(SidSpeed::Default); break;
       case '1': case '2': case '3': ToggleMute((uint8_t)(code - '1')); break;
    }
 }

@@ -43,7 +43,7 @@ FLASHMEM bool SidMute::append(SidFrame &f, uint32_t frameCycles, uint16_t addr, 
    if (!f.callCount)
    {
       if (f.callCap == 0) return false;
-      f.calls[f.callCount++] = SidCall{0, 0, f.writeCount, 0};
+      f.calls[f.callCount++] = SidCall{0, 0, f.writeCount, 0, 0, true};
    }
    SidCall &last = f.calls[f.callCount - 1];
    const uint32_t offset = last.count ? last.span + AfterLastWrite : 0;

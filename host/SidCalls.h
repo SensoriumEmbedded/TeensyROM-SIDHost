@@ -8,6 +8,11 @@
 // call each write keeps its cycle offset from the call's first, and the calls keep the
 // tune's write order. A call that is still open when the frame ends is cut there.
 //
+// Given the driver's marker address, its writes, where each play call returns, are left out:
+// they must never reach the chip's bus. Each ends a bus call, and the call after it starts a
+// play call (playStart), which is what a playback speed retimes by (SidSpeed.h). Without
+// markers only a frame's first call starts one.
+//
 // SidFramePair holds two frames, so the emulator can fill one while the other plays.
 // Plain C++, no Arduino; the native harness uses it too.
 #pragma once
@@ -22,10 +27,13 @@ static_assert(sizeof(BusWrite) == 6, "the bus snoop's write records keep their s
 
 struct SidCall
 {
-   uint16_t at;     // the first write's cycle, counted from the frame's first cycle
-   uint16_t span;   // cycles from the first write to the last
-   uint16_t first;  // index of the first write in the frame's list
+   uint16_t at;       // when the first write is due, counted in cycles from the frame's start
+   uint16_t span;     // cycles from the first write to the last
+   uint16_t first;    // index of the first write in the frame's list
    uint16_t count;
+   uint16_t frameAt;  // the first write's cycle in the frame as the tune made it; `at` until a
+                      // speed retimes the call (SidSpeed.h)
+   bool playStart;    // the first call of a play call, or of the frame
 };
 
 struct SidFrame
@@ -40,21 +48,31 @@ struct SidFrame
    uint16_t hostWrites;  // the list's last writes are the host's, not the tune's (SidMute.h)
 };
 
-// Cuts writes[0..n) of a frame that began at machine cycle frameStart into f's lists.
-// A frame is shorter than 65,536 cycles, so every position fits 16 bits.
-inline void sidCutCalls(const SidWrite *writes, uint32_t n, uint32_t frameStart, uint32_t maxGap, uint32_t maxSpan, SidFrame &f)
+// Cuts writes[0..n) of a frame that began at machine cycle frameStart into f's lists, the
+// writes to `marker` left out when it is not 0. A frame is shorter than 65,536 cycles, so every
+// position fits 16 bits.
+inline void sidCutCalls(const SidWrite *writes, uint32_t n, uint32_t frameStart, uint32_t maxGap, uint32_t maxSpan, SidFrame &f,
+                        uint16_t marker = 0)
 {
    f.callCount = f.writeCount = f.hostWrites = 0;
    SidCall *call = nullptr;
    uint32_t last = 0;
+   bool playStart = true;
    for (uint32_t i = 0; i < n; i++)
    {
+      if (marker && writes[i].addr == marker)
+      {
+         call = nullptr;
+         playStart = true;
+         continue;
+      }
       const uint32_t at = writes[i].cycle - frameStart;
       if (!call || at - last > maxGap || at - call->at > maxSpan)
       {
          if (f.callCount == f.callCap) { f.overflow = true; return; }
          call = &f.calls[f.callCount++];
-         *call = SidCall{(uint16_t)at, 0, f.writeCount, 0};
+         *call = SidCall{(uint16_t)at, 0, f.writeCount, 0, (uint16_t)at, playStart};
+         playStart = false;
       }
       if (f.writeCount == f.writeCap) { f.overflow = true; return; }
       f.writes[f.writeCount++] = BusWrite{(uint16_t)(at - call->at), writes[i].addr, writes[i].value, writes[i].value};
@@ -68,6 +86,7 @@ class SidFramePair
 {
 public:
    uint32_t maxGap = 64, maxSpan = 1000;   // see sidCutCalls
+   uint16_t marker = 0;                    // the driver's marker writes, left out: see sidCutCalls
 
    // scratch takes the machine's writes for one frame before they are cut.
    void init(SidFrame a, SidFrame b, SidWrite *scratch, uint32_t scratchCap)
@@ -89,7 +108,7 @@ public:
       f.number = number_++;
       m.runFrame();
       f.overflow = m.writeOverflow();
-      sidCutCalls(scratch_, m.writeCount(), f.startCycle, maxGap, maxSpan, f);
+      sidCutCalls(scratch_, m.writeCount(), f.startCycle, maxGap, maxSpan, f, marker);
       count_++;
       return &f;
    }
