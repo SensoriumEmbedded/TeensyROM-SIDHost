@@ -55,6 +55,11 @@ int main()
    assert(pressed(none.m, Scan().down(0, 4).m, k, 8) == 1 && k[0].code == 0x85);
    assert(pressed(none.m, Scan().down(0, 1).m, k, 8) == 1 && k[0].code == 0x0D);
 
+   // Held, for the repeat: CRSR-RIGHT while down, CRSR-LEFT while SHIFT is held with it too.
+   const Scan right = Scan().down(0, 2), left = Scan().down(0, 2).down(1, 7);
+   assert(held(right.m, 0x1D) && !held(right.m, 0x9D) && held(left.m, 0x9D) && !held(left.m, 0x1D));
+   assert(!held(none.m, 0x1D) && !held(Scan().down(1, 7).m, 0x01));
+
    puts("PASS: keys decode, shift, modifiers, edges and order");
    return 0;
 }

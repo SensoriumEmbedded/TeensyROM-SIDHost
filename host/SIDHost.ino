@@ -118,6 +118,8 @@ enum : uint32_t {
    StubWaitmS      = 500,    // after reset release: no DMA in a C128's first ~80 mS, and the KERNAL init runs
    StubTimeoutmS   = 5000,   // a stub that has not said ready by then never will
    PollmS          = 20,     // keyboard scans, about once a frame
+   RepeatDelaymS   = 267,    // a held cursor key repeats as the KERNAL's: 16 jiffies, then every 4
+   RepeatmS        = 67,
    BenchFrames     = 50,
    DmaFailLimit    = 10,     // consecutive polls with no read before giving up on the bus
    StartLeadmS     = 20,     // the first frame is due this long after both slots are full
@@ -160,6 +162,8 @@ static char CaptureNote[41];      // what the last capture did, shown once the s
 static uint8_t DmaFails;
 static uint8_t LastKeys[SidKeys::Columns];   // the last scan
 static uint8_t KeyCount;
+static uint8_t RepeatCode;        // the cursor key held, 0 for none
+static uint32_t RepeatAtmS;       // when it next repeats
 
 // The views F1, F3, F5, F7 and F8 (Shift+F7) switch between. Each draws rows ViewFirstRow-ViewLastRow from
 // SID 1 as the tune has played it; the rest of the screen is the same in all of them.
@@ -975,6 +979,16 @@ FLASHMEM void loop()
    {
       ShowKey(keys[i]);
       HandleKey(keys[i].code);
+      const uint8_t c = keys[i].code;
+      if (c == 0x1D || c == 0x9D || c == 0x11 || c == 0x91) { RepeatCode = c; RepeatAtmS = now + RepeatDelaymS; }
+   }
+   // The cursor keys repeat while held, as GETIN's do for the menu's player; the speed is what
+   // they set. Only they: SPACE, which the KERNAL repeats too, pauses here.
+   if (RepeatCode && (!StubReady || !SidKeys::held(scan, RepeatCode))) RepeatCode = 0;
+   else if (RepeatCode && (int32_t)(now - RepeatAtmS) >= 0)
+   {
+      RepeatAtmS = now + RepeatmS;   // from now: a late poll gives one repeat, not a burst
+      HandleKey(RepeatCode);
    }
 }
 

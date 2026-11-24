@@ -14,8 +14,8 @@ comparison against a real 6510). Phase 3, the visualizations, is under way: F1
 shows the SID's registers as the tune writes them, F3 a piano roll, F5 an
 oscilloscope per voice, F7 a spectrum analyzer, and F8 (Shift+F7) the player's
 own counters. Keys follow the menu's SID player: +/- change song, P, F4 or Space
-pause, CRSR left/right and up/down change the speed by 0.25 % and 2 % (L switches
-linear and log, D goes back to normal), and 1-3 mute a voice of the first SID on the chip: its note fades out,
+pause, CRSR left/right and up/down change the speed by 0.25 % and 2 %, repeating
+while held (L switches linear and log, D goes back to normal), and 1-3 mute a voice of the first SID on the chip: its note fades out,
 and unmuted it comes back with a fresh attack. The views keep showing what the
 tune plays, with the muted voice drawn in grey and an x for its digit on the
 help row. The scope draws a voice on

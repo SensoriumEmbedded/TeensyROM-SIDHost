@@ -48,15 +48,22 @@ namespace SidKeys
    };
 
    static inline bool isModifier(uint8_t index) { return Plain[index] <= ModCtrl && Plain[index] != 0x03; }
+   static inline bool isDown(const uint8_t scan[Columns], uint8_t index) { return !(scan[index >> 3] & (1u << (index & 7))); }
+
+   static SIDKEYS_FLASH uint8_t modifiers(const uint8_t scan[Columns])
+   {
+      uint8_t mods = 0;
+      for (uint8_t i = 0; i < 64; i++)
+         if (isDown(scan, i) && isModifier(i)) mods |= Plain[i];
+      return mods;
+   }
 
    // before and now: $DC01 read with column c driven low, at [c]. Writes the keys down in `now`
    // and up in `before` to out (room for n), in matrix order, each with the modifiers down in
    // `now`; returns how many. SHIFT picks the shifted code; C= and CTRL only show in mods.
    static SIDKEYS_FLASH size_t pressed(const uint8_t before[Columns], const uint8_t now[Columns], Key *out, size_t n)
    {
-      uint8_t mods = 0;
-      for (uint8_t i = 0; i < 64; i++)
-         if (!(now[i >> 3] & (1u << (i & 7))) && isModifier(i)) mods |= Plain[i];
+      const uint8_t mods = modifiers(now);
       size_t count = 0;
       for (uint8_t i = 0; i < 64 && count < n; i++)
       {
@@ -65,5 +72,15 @@ namespace SidKeys
          out[count++] = Key{(mods & ModShift) ? Shifted[i] : Plain[i], mods};
       }
       return count;
+   }
+
+   // Whether a key down in `scan` gives `code` with the SHIFT state there: a key held for the
+   // KERNAL's repeat, which stops when the key, or the SHIFT that made its code, is let go.
+   static SIDKEYS_FLASH bool held(const uint8_t scan[Columns], uint8_t code)
+   {
+      const bool shift = modifiers(scan) & ModShift;
+      for (uint8_t i = 0; i < 64; i++)
+         if (isDown(scan, i) && !isModifier(i) && (shift ? Shifted[i] : Plain[i]) == code) return true;
+      return false;
    }
 }
