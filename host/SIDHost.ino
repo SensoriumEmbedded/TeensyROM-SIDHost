@@ -4,7 +4,7 @@
 // tune runs in (SidMachine) and replaying its SID writes to the real chip by DMA,
 // while the C64 itself runs only the small cartridge in stub/.
 //
-// It boots from the launch record the menu's Shift+Return leaves, serves the
+// It boots from the launch record the menu's Shift+S leaves, serves the
 // cartridge, draws the tune's header on the C64 screen by DMA, times the emulator
 // on this board, plays the tune's start song (SidBus.h puts every write on its
 // cycle), scans the C64's keyboard itself, and hands the machine back to
