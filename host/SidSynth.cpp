@@ -108,18 +108,19 @@ FLASHMEM uint8_t SidSynth::noiseOut(uint32_t n)
 FLASHMEM uint8_t SidSynth::osc(uint8_t v) const
 {
    const Voice &x = voice[v];
-   switch (x.control >> 4)
+   const uint8_t waves = x.control >> 4;
+   if (waves == 8) return noiseOut(x.noise);
+   const bool combined = waves & (waves - 1);
+   if (!waves || (combined && (chip == Mos6581 || (waves & 8)))) return 0;
+   uint8_t out = 0xFF;
+   if (waves & 1)
    {
-      case 1:
-      {
-         const uint32_t msb = (x.control & Ring) ? x.acc ^ voice[source(v)].acc : x.acc;
-         return (uint8_t)(((msb & 0x800000) ? ~x.acc : x.acc) >> 15);
-      }
-      case 2: return (uint8_t)(x.acc >> 16);
-      case 4: return ((x.control & Test) || (x.acc >> 12) >= x.pw) ? 0xFF : 0x00;
-      case 8: return noiseOut(x.noise);
-      default: return 0;   // none, or a combination: see the header
+      const uint32_t msb = (x.control & Ring) ? x.acc ^ voice[source(v)].acc : x.acc;
+      out &= (uint8_t)(((msb & 0x800000) ? ~x.acc : x.acc) >> 15);
    }
+   if (waves & 2) out &= (uint8_t)(x.acc >> 16);
+   if (waves & 4) out &= ((x.control & Test) || (x.acc >> 12) >= x.pw) ? 0xFF : 0x00;
+   return out;
 }
 
 // Cycles from accumulator `acc` stepping by `freq` until its bit 23 next rises. freq is at most

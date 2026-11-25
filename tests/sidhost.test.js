@@ -362,6 +362,20 @@ test('OSC3 and ENV3 reads come from the SID model, or 3 and 0 with --fixed-reads
   assert.ok(fixed.rows.every((r) => r[0] === 3 && r[1] === 3 && r[2] === 0), 'with --fixed-reads');
 });
 
+test('saw and triangle on voice 3 read as the chip given: never bit 7 on a 6581, sometimes on an 8580', { skip }, () => {
+  const file = makePsid({
+    speed: 0, songs: 1,
+    initCode: [0xA9, 0xFF, 0x8D, 0x0E, 0xD4, 0x8D, 0x0F, 0xD4, 0xA9, 0x30, 0x8D, 0x12, 0xD4, 0x60],
+    playCode: [0xAD, 0x1B, 0xD4, 0x8D, 0x00, 0xD4, 0x60],
+  });
+  const old = run(file, ['-n', '40']);
+  assert.equal(old.status, 0);
+  assert.ok(old.rows.every((r) => (r[0] & 0x80) === 0), 'as a 6581');
+  const newer = run(file, ['-n', '40', '--chip', '8580']);
+  assert.equal(newer.status, 0);
+  assert.ok(newer.rows.some((r) => (r[0] & 0x80) !== 0), 'as an 8580');
+});
+
 test('a frequency register reads as the note the real chip sounds', { skip }, () => {
   const exe = path.join(dir, 'notes');
   const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,

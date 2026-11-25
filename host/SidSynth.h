@@ -7,11 +7,12 @@
 // change it (a sync, a noise clock, an envelope step). The accumulators are always kept; the
 // noise registers and envelopes only of the voices asked for.
 //
-// Combined waveforms read 0, as on a 6581, whose outputs pull each other down to nearly nothing.
-// An 8580's do not, and tunes test for one or the other that way; which chip the machine has is
-// not known here. On the chips, noise combined with another waveform also clears bits of the
-// noise register as it clocks, and they stay cleared until a test-bit reset; the model keeps
-// the register whole. No waveform reads 0.
+// Combined waveforms depend on the chip, which `chip` says (the host finds it at start-up). A
+// 6581's read 0: its outputs pull each other down to nearly nothing. An 8580's do not, and tunes
+// test for one or the other that way; the model answers them as the AND of the waveforms
+// combined, an approximation of the 8580's own tables. Noise combined with another waveform reads
+// 0 on either chip: the outputs pull down, and the noise register's bits clear as it clocks until
+// a test-bit reset (the model keeps the register whole). No waveform reads 0.
 // Plain C++17: the native tests compile it too.
 #pragma once
 #include <stdint.h>
@@ -21,6 +22,7 @@ struct SidSynth
    enum : uint8_t { Gate = 0x01, Sync = 0x02, Ring = 0x04, Test = 0x08 };   // control register bits
    enum : uint8_t { Attack, DecaySustain, Release };
    enum : uint32_t { NoiseReset = 0x7FFFF8 };
+   enum Chip : uint8_t { Mos6581, Mos8580 };
 
    struct Voice
    {
@@ -38,6 +40,7 @@ struct SidSynth
    uint32_t oscAt;    // the cycle the oscillators are at
    uint8_t tracked;   // bit v: voice v's noise register and envelope are kept
    uint8_t noiseHeld; // bit v: voice v's noise register stays where it is while nothing reads it; reset clears it
+   Chip chip = Mos6581;   // how combined waveforms read; reset leaves it
 
    void reset(uint32_t cycle, uint8_t tracked = 7);
    // A write to register reg ($00-$1F) of the chip on `cycle`. Cycles never go back.

@@ -192,6 +192,7 @@ FLASHMEM void SidMachine::begin(uint8_t song0)
    vicIrq_ = 0;
    cycle_ = 0;
    synth_.reset(0, 1 << 2);   // OSC3 and ENV3 show voice 3 alone
+   synth_.chip = sidChip;
    playCalls_ = 0;
    skipped_ = 0;
    clearWrites();

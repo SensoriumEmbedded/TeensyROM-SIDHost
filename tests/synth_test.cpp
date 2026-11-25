@@ -167,6 +167,33 @@ static void waveforms()
    // Saw and triangle together, as tunes test for the chip: never bit 7, as on a 6581.
    s.write(0x12, 0x30, s.oscAt);
    for (int i = 0; i < 4096; i++) assert(s.osc3(s.oscAt + 7) == 0);
+   // On an 8580 the AND of the two: bit 7 for the quarter of each period where the saw's top bit
+   // and the falling triangle's are both set, and each part alone where the other reads all ones.
+   s.chip = SidSynth::Mos8580;
+   unsigned high = 0;
+   for (int i = 0; i < 4096; i++)
+   {
+      const uint8_t out = s.osc3(s.oscAt + 7);
+      const uint32_t acc = s.voice[2].acc;
+      const uint8_t saw = (uint8_t)(acc >> 16), tri = (uint8_t)(((acc & 0x800000) ? ~acc : acc) >> 15);
+      assert(out == (saw & tri));
+      high += out >> 7;
+   }
+   assert(high > 4096 / 8 && high < 4096 * 3 / 8);
+   s.write(0x12, 0x60, s.oscAt);   // saw and pulse: the saw where the pulse is high, else 0
+   s.write(0x10, 0x00, s.oscAt);
+   s.write(0x11, 0x08, s.oscAt);   // pulse width half
+   for (int i = 0; i < 1024; i++)
+   {
+      const uint8_t out = s.osc3(s.oscAt + 13);
+      const uint32_t acc = s.voice[2].acc;
+      assert(out == (((acc >> 12) >= 0x800) ? (uint8_t)(acc >> 16) : 0));
+   }
+   s.write(0x12, 0xA0, s.oscAt);   // noise and saw: 0 on an 8580 too
+   for (int i = 0; i < 256; i++) assert(s.osc3(s.oscAt + 13) == 0);
+   s.write(0x12, 0x00, s.oscAt);
+   assert(s.osc(2) == 0);   // still none
+   s.chip = SidSynth::Mos6581;
 }
 
 static void noise()

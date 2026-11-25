@@ -8,8 +8,9 @@
 // picture every frame and sends nothing: no trigger is needed to keep it still. A synced voice
 // covers two of its source's periods, the pitch it sounds at. Noise has no period; its trace is
 // the noise register's output over a fixed 16 cycles a sample, from where the model's register
-// is. Combined waveforms read 0 in the model (SidSynth.h), so they draw as a flat line, as does
-// a voice with no waveform.
+// is. Combined waveforms draw as the model answers them for the chip (SidSynth.h): flat on a 6581,
+// whose combinations read 0, the AND of their parts on an 8580. Noise combined with anything, and
+// no waveform, draw flat on either: the chips put out next to nothing.
 //
 // Plain C++17: the native tests compile it too. The caller owns the buffers.
 #pragma once

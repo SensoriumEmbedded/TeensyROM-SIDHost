@@ -11,6 +11,14 @@
 
 enum : uint32_t { CyclesPerNoiseSample = 16, StepFraction = 22 };
 
+// Whether waveform bits `waves` (the control register's top four) draw as a tone over a period:
+// one of triangle, saw and pulse, or on an 8580 a combination of them.
+static FLASHMEM bool sidTraceTone(uint8_t waves, SidSynth::Chip chip)
+{
+   if (!waves || (waves & 8)) return false;
+   return !(waves & (waves - 1)) || chip == SidSynth::Mos8580;
+}
+
 // The phase a voice at freq gains a sample, with two of window's periods across the trace, in
 // 2^-StepFraction units. Rounded up, so a sample due exactly on a period's start lands on it, not
 // one unit before the end of the period before. freq << 47 and a sample's multiple of the step
@@ -37,23 +45,22 @@ FLASHMEM void sidTrace(const SidSynth &model, uint8_t v, uint8_t out[SidTraceWid
    SidSynth::Voice &src = s.voice[SidSynth::source(v)];
    const uint8_t level = x.level;
    const bool test = x.control & SidSynth::Test;
-   switch (x.control >> 4)
+   const uint8_t waves = x.control >> 4;
+   if (waves == 8)
    {
-      case 8:
+      uint32_t clocked = 0;
+      for (uint16_t i = 0; i < SidTraceWidth; i++)
       {
-         uint32_t clocked = 0;
-         for (uint16_t i = 0; i < SidTraceWidth; i++)
-         {
-            const uint32_t clocks = test ? 0 : (uint32_t)(((uint64_t)i * CyclesPerNoiseSample * x.freq + 0x80000) >> 20);
-            for (; clocked < clocks; clocked++) x.noise = SidSynth::clockNoise(x.noise);
-            out[i] = rowOf(s.osc(v), level);
-         }
-         return;
+         const uint32_t clocks = test ? 0 : (uint32_t)(((uint64_t)i * CyclesPerNoiseSample * x.freq + 0x80000) >> 20);
+         for (; clocked < clocks; clocked++) x.noise = SidSynth::clockNoise(x.noise);
+         out[i] = rowOf(s.osc(v), level);
       }
-      case 1: case 2: case 4: break;
-      default:
-         memset(out, rowOf(128, level), SidTraceWidth);
-         return;
+      return;
+   }
+   if (!sidTraceTone(waves, s.chip))
+   {
+      memset(out, rowOf(128, level), SidTraceWidth);
+      return;
    }
    // Two periods over the width: phase steps 2^25 / SidTraceWidth a sample at the window's
    // frequency. The source starts at phase 0 too; it rises (and syncs) halfway through each of
@@ -92,11 +99,11 @@ FLASHMEM SidTraceKey sidTraceKey(const SidSynth &model, uint8_t v)
    SidTraceKey k{};
    k.control = x.control;
    k.level = x.level;
-   const uint8_t wave = x.control >> 4;
-   if (wave != 1 && wave != 2 && wave != 4 && wave != 8) return k;
+   const uint8_t waves = x.control >> 4;
+   if (waves != 8 && !sidTraceTone(waves, model.chip)) return k;
    k.freq = x.freq;
-   if (wave == 4) k.pw = x.pw;
-   if (wave == 8) k.noise = x.noise;
+   if (waves & 4) k.pw = x.pw;
+   if (waves == 8) k.noise = x.noise;
    else if (x.control & (SidSynth::Ring | SidSynth::Sync))
    {
       k.srcFreq = src.freq;

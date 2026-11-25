@@ -10,18 +10,19 @@ keyboard and draws its screen while the C64 is held for the SID writes.
 
 Status: Phases 0-2 are done (emulation checked against siddump over the HVSC
 collection, cycle-scheduled playback, subsong and pause keys, bus capture
-comparison against a real 6510). Phase 3, the visualizations, is under way: F1
-shows the SID's registers as the tune writes them, F3 a piano roll, F5 an
-oscilloscope per voice, F7 a spectrum analyzer, and F8 (Shift+F7) the player's
-own counters. Keys follow the menu's SID player: +/- change song, P, F4 or Space
-pause, CRSR left/right and up/down change the speed by 0.25 % and 2 %, repeating
-while held (L switches linear and log, D goes back to normal), and 1-3 mute a voice of the first SID on the chip: its note fades out,
-and unmuted it comes back with a fresh attack. The views keep showing what the
-tune plays, with the muted voice drawn in grey and an x for its digit on the
-help row. The scope draws a voice on
-combined waveforms as a flat line, as a 6581 outputs them, until the host can
-tell which chip it has; the spectrum's filter is an approximation of the chip's.
-RSID and BASIC tunes are open.
+comparison against a real 6510), and so are Phase 3's visualizations: F1 shows
+the SID's registers as the tune writes them, F3 a piano roll, F5 an oscilloscope
+per voice, F7 a spectrum analyzer, and F8 (Shift+F7) the player's own counters.
+Keys follow the menu's SID player: +/- change song, P, F4 or Space pause, CRSR
+left/right and up/down change the speed by 0.25 % and 2 %, repeating while held
+(L switches linear and log, D goes back to normal), and 1-3 mute a voice of the
+first SID on the chip: its note fades out, and unmuted it comes back with a
+fresh attack. The views keep showing what the tune plays, with the muted voice
+drawn in grey and an x for its digit on the help row. At launch the host tests
+the machine's SID, 6581 or 8580, as tunes do, and its model answers combined
+waveforms as that chip does (an 8580's as the AND of their parts, an
+approximation); the spectrum's filter is an approximation too. RSID and BASIC
+tunes are open.
 
 ## Layout
 

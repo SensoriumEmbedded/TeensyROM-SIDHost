@@ -178,6 +178,8 @@ enum : uint8_t { ViewFirstRow = 8, ViewLastRow = 18, ViewBarRow = 24, MuteDigits
 static SidState Played;
 static SidMute Mute;   // silences Played.muted's voices on the chip
 static SidSpeed Speed;   // the playback speed, as the menu's SID player sets it; normal at each launch
+static SidSynth::Chip SidChip = SidSynth::Mos6581;   // the real chip, found once at launch
+static bool SidChipFound;                            // the test ran: SidChip is its answer
 static uint8_t View = LightsView;
 static char BenchText[2][41], MachineText[41], KeyText[41];   // the Stats view's lines
 // The time the visuals took after each frame played, per view: feeding the model, sampling,
@@ -600,6 +602,31 @@ static FLASHMEM bool SaveCapture(const SidCapHeader &head, char *path, size_t ca
    return false;
 }
 
+// The real SID, 6581 or 8580, told the way tunes tell it: voice 3 on saw and triangle at the top
+// frequency, where a period is 256 cycles, and OSC3 read on 256 cycles in a row. A 6581's
+// combined waveforms read next to nothing and never set bit 7; an 8580's set it for about a
+// quarter of each period. Voice 3 is off the output and the volume 0 meanwhile, so nothing
+// sounds whatever its envelope holds; its registers, the filter's and the volume end at 0. The
+// models then answer combined waveforms as the chip does: the tune's OSC3 reads, the scope, the
+// spectrum.
+static FLASHMEM void DetectSidChip()
+{
+   uint8_t quiet = 0x80, test = SidSynth::Test, top[2] = {0xFF, 0xFF}, sawTri = 0x30, zeros[0x0B] = {}, osc3[256] = {};
+   for (uint8_t tries = 0; tries < 3 && !SidChipFound; tries++)
+   {
+      SidChipFound = C64Dma(DMA_WRITE, 0xD418, &quiet, 1, DMA_ADDR_FIXED) && C64Dma(DMA_WRITE, 0xD412, &test, 1, DMA_ADDR_FIXED) &&
+                     C64Dma(DMA_WRITE, 0xD40E, top, 2, DMA_ADDR_INCREMENT) &&
+                     C64Dma(DMA_WRITE, 0xD412, &sawTri, 1, DMA_ADDR_FIXED) &&
+                     C64Dma(DMA_READ, 0xD41B, osc3, sizeof osc3, DMA_ADDR_FIXED);
+      C64Dma(DMA_WRITE, 0xD40E, zeros, sizeof zeros, DMA_ADDR_INCREMENT);
+   }
+   bool high = false;
+   for (uint16_t i = 0; i < sizeof osc3 && SidChipFound; i++) high |= osc3[i] & 0x80;
+   SidChip = high ? SidSynth::Mos8580 : SidSynth::Mos6581;
+   Machine.sidChip = SidChip;
+   VisScope::Model.chip = SidChip;
+}
+
 // A real SID's oscillators have run since power-on and its envelopes are where the last tune
 // left them; the emulated one starts each voice at phase 0, its noise register reset and its
 // envelope at 0. The test bits give the first two. Every register to 0 then holds them there
@@ -702,8 +729,9 @@ static FLASHMEM void DrawScreen()
       BenchEmulator(BenchText[0], sizeof BenchText[0], BenchText[1], sizeof BenchText[1]);
    }
    else Canvas.line(3, Status, 10);
-   snprintf(MachineText, sizeof MachineText, "Machine: %s %s  core " TRVersion TRVersionSuffix,
-            (TimingVidTODClks & rvtcC128) ? "C128" : "C64", (TimingVidTODClks & rvtcNTSC) ? "NTSC" : "PAL");
+   snprintf(MachineText, sizeof MachineText, "Machine: %s %s %s  core " TRVersion TRVersionSuffix,
+            (TimingVidTODClks & rvtcC128) ? "C128" : "C64", (TimingVidTODClks & rvtcNTSC) ? "NTSC" : "PAL",
+            !SidChipFound ? "SID?" : SidChip == SidSynth::Mos8580 ? "8580" : "6581");
    Canvas.line(23, "+/- song  Space pause  Mute 123  X menu", 15);
    ShowMutes();
    ShowSpeed();
@@ -947,6 +975,7 @@ FLASHMEM void loop()
       Canvas.invalidate();   // the KERNAL cleared the screen after the reset
       VisScope::Plot.invalidate();   // the stub copied the ROM's characters over the cells
       CharsetSent = 0;
+      if (!SidChipFound) DetectSidChip();   // the stub runs nothing that touches the SID
       DrawScreen();
       if (CaptureNote[0]) Canvas.line(21, CaptureNote, 13);
       if (TuneLoaded)

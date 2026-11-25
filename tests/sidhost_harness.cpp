@@ -28,6 +28,7 @@ static void usage()
       "  --max-frames <n>     give up after this many frames without the rows arriving (default 4x rows)\n"
       "  --flat-io     VIC and CIA registers read back what was written, like a timing-free reference\n"
       "  --fixed-reads OSC3 and ENV3 read 3 and 0, as siddump answers, instead of the SID model's values\n"
+      "  --chip 8580   the SID model answers combined waveforms as an 8580 (default 6581), for a capture from one\n"
       "  --io-reads    print every read of $D000-$DFFF and $00/$01 as 'cycle pc addr value', per frame\n"
       "  --zero-regs   enter play with A=X=Y=0, as siddump does (experiment)\n"
       "  --no-fast-idle  tick every cycle of the driver's idle loop (the reference for the fast-forward)\n"
@@ -213,6 +214,7 @@ int main(int argc, char **argv)
    const char *path = nullptr;
    int song = -1, rows = 3000, maxFrames = -1, clock = 0;
    bool trace = false, rowsPerFrame = false, rowsSet = false, flatIo = false, fixedReads = false, ioReads = false, zeroRegs = false, fastIdle = true;
+   bool chip8580 = false;
    bool calls = false, callList = false, native = false, blank = false;
    const char *writeCapPath = nullptr, *comparePath = nullptr;
    long maxGap = -1, maxSpanArg = -1;
@@ -231,6 +233,7 @@ int main(int argc, char **argv)
       else if (a == "--max-frames") maxFrames = atoi(next());
       else if (a == "--flat-io") flatIo = true;
       else if (a == "--fixed-reads") fixedReads = true;
+      else if (a == "--chip") chip8580 = std::string(next()) == "8580";
       else if (a == "--io-reads") { ioReads = true; trace = true; }
       else if (a == "--zero-regs") zeroRegs = true;
       else if (a == "--no-fast-idle") fastIdle = false;
@@ -286,6 +289,7 @@ int main(int argc, char **argv)
    m.setWriteBuffer(writes.data(), (uint32_t)writes.size());
    m.flatIo = flatIo;
    m.fixedReads = fixedReads;
+   m.sidChip = chip8580 ? SidSynth::Mos8580 : SidSynth::Mos6581;
    m.zeroRegsAtPlay = zeroRegs;
    m.fastIdle = fastIdle;
    if (ioReads) m.setReadLog(reads.data(), (uint32_t)reads.size());

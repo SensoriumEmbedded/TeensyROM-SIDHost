@@ -93,6 +93,7 @@ public:
    // Reads of OSC3 and ENV3 answer 3 and 0, as siddump does, instead of the model's
    // values: for comparing with it. flatIo answers what was written to them instead.
    bool fixedReads = false;
+   SidSynth::Chip sidChip = SidSynth::Mos6581;   // the real chip the OSC3 reads answer as
    // Reads of VIC, CIA and SID registers answer the last value written to them
    // instead of the live chip, which is what a timing-free player such as siddump does.
    // For telling an emulation difference from a reference's limitation; never on

@@ -74,6 +74,22 @@ static void traces()
    for (uint16_t i = 0; i < W; i++) assert(ys[i] == Mid);
    trace(voiceOn(0, 0x30, 0x1000), 0, ys);
    for (uint16_t i = 0; i < W; i++) assert(ys[i] == Mid);
+   // On an 8580 a combination draws as the AND of its parts: saw and triangle at the bottom for
+   // most of each period, up where the saw's top half meets the triangle's falling one.
+   SidSynth chip = voiceOn(0, 0x30, 0x1000);
+   chip.chip = SidSynth::Mos8580;
+   trace(chip, 0, ys);
+   unsigned up = 0;
+   for (uint16_t i = 0; i < W; i++) up += ys[i] < Mid;
+   assert(up > W / 8 && up < W / 2);
+   chip.write(0, 0x55, chip.oscAt + 1);   // and its key now follows the frequency
+   const SidSynth before = chip;
+   chip.write(1, 0x20, chip.oscAt + 2);
+   assert(sidTraceKey(before, 0) != sidTraceKey(chip, 0));
+   // Noise with anything draws flat on either chip.
+   chip.write(4, 0x90 | SidSynth::Gate, chip.oscAt + 3);
+   trace(chip, 0, ys);
+   for (uint16_t i = 0; i < W; i++) assert(ys[i] == Mid);
 
    // The test bit holds the oscillator at 0: a saw flat at the bottom, a pulse flat at the top.
    trace(voiceOn(0, 0x20 | SidSynth::Test, 0x1000), 0, ys);
