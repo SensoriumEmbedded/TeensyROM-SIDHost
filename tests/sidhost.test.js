@@ -211,6 +211,51 @@ test('an interrupt line held where the CPU ignores it does not stop the idle ski
   }
 });
 
+test("a loop of the tune's own that repeats unchanged is skipped, and one that reads a counter is not", { skip }, () => {
+  harness();
+  const lo = (a) => a & 0xFF, hi = (a) => a >> 8;
+  const more = 0x1032, count = 0x1031;
+  // init jumps here and never returns: the driver's SEI holds unless the code clears it. Each
+  // loop starts at 'top', its JMP back included; 'bump' writes count + 1 to $D402.
+  const bump = [0xEE, lo(count), hi(count), 0xAD, lo(count), hi(count), 0x8D, 0x02, 0xD4];
+  const tail = (top) => [...bump, 0x4C, lo(top), hi(top)];
+  const own = (setup, loop) => {
+    const top = more + 5 + setup.length;
+    return makePsid({ initCode: [0x4C, lo(more), hi(more)], ...loop.psid,
+      moreCode: [0xA9, 0x0F, 0x8D, 0x18, 0xD4, ...setup, ...loop.code(top)] });
+  };
+  // CIA 2 timer A counting $4000 cycles, its interrupt off.
+  const ciaTimer = [0xA9, 0x00, 0x8D, 0x04, 0xDD, 0xA9, 0x40, 0x8D, 0x05, 0xDD, 0xA9, 0x11, 0x8D, 0x0E, 0xDD];
+  // Waits for a read to reach a value and then to leave it; a write each time round.
+  const edge = (read, cmp, until, away) => ({ code: (top) => [...read, ...cmp, until, 0xF9, ...bump,
+    ...read, ...cmp, away, 0xF9, 0x4C, lo(top), hi(top)] });
+  const cases = {
+    // Play writes every frame; between the interrupts the CPU sits in JMP *.
+    'JMP *': [own([0x58], { code: (top) => [0x4C, lo(top), hi(top)] }), 40],
+    // Play sets a flag that the main loop waits for and clears.
+    'RAM flag': [own([0x58], { psid: { playCode: [0xA9, 0x01, 0x85, 0xFB, 0x60] },
+      code: (top) => [0xA5, 0xFB, 0xF0, 0xFC, 0xA9, 0x00, 0x85, 0xFB, ...tail(top)] }), 40],
+    // CIA 2's underflow flag, polled with its interrupt off.
+    '$DD0D poll': [own(ciaTimer, { code: (top) => [0xAD, 0x0D, 0xDD, 0x29, 0x01, 0xF0, 0xF9, ...tail(top)] }), 40],
+    // The raster latch, polled and acknowledged; a CIA-speed song, so the raster interrupt is off.
+    '$D019 poll': [own([], { psid: { speed: 0b11 }, code: (top) => [0xAD, 0x19, 0xD0, 0x4A, 0x90, 0xFA, 0xA9, 0x01, 0x8D, 0x19, 0xD0, ...tail(top)] }), 40],
+    // A raster line: the value changes at the end of each line, so only part of each is skipped.
+    '$D012 poll': [own([], edge([0xAD, 0x12, 0xD0], [0xC9, 0x80], 0xD0, 0xF0)), 25],
+    // A CIA timer and OSC3 change every cycle, and a counter in memory every iteration: never
+    // skipped, and the writes stay where they were.
+    'CIA timer poll': [own(ciaTimer, edge([0xAD, 0x05, 0xDD], [0xC9, 0x20], 0xD0, 0xF0)), 0],
+    'OSC3 poll': [own([0xA9, 0x10, 0x8D, 0x0F, 0xD4, 0xA9, 0x21, 0x8D, 0x12, 0xD4],
+      edge([0xAD, 0x1B, 0xD4], [0xC9, 0xF0], 0x90, 0xB0)), 0],
+    'memory counter': [own([], { code: (top) => [0xE6, 0xFB, 0xD0, 0xFC, ...tail(top)] }), 0],
+  };
+  for (const [name, [file, frames]] of Object.entries(cases)) {
+    const fast = idleTrace(file, []), slow = idleTrace(file, ['--no-fast-idle']);
+    assert.ok(fast.writes.length > 40, `${name}: ${fast.writes.length} writes`);
+    assert.ok(fast.skipped >= frames * 19656, `${name}: only ${fast.skipped} cycles skipped in 50 frames`);
+    assert.deepEqual(fast.writes, slow.writes, name);
+  }
+});
+
 // The --calls listing: F <frame> <startCycle> <calls> <writes>, C <at> <span> <count>, W <offset> <addr> <value>.
 function callWrites(out) {
   const got = [];

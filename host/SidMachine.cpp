@@ -200,6 +200,8 @@ FLASHMEM void SidMachine::begin(uint8_t song0)
    synth_.chip = sidChip;
    playCalls_ = 0;
    skipped_ = 0;
+   loop_ = LoopTrack{};
+   lastFetch_ = 0;
    clearWrites();
    m6526_init(&cia1_);
    m6526_init(&cia2_);
@@ -303,7 +305,11 @@ SID_HOT void SidMachine::write(uint16_t a, uint8_t v)
 {
    const uint8_t bank = cpuPort_ & 7;
    if (a >= 0xD000 && a < 0xE000 && (bank & 3) != 0 && (bank & 4)) ioWrite(a, v);
-   else mem_.ram[a] = v;
+   else
+   {
+      if (mem_.ram[a] != v) loop_.dirty = true;
+      mem_.ram[a] = v;
+   }
 }
 
 static inline bool inSid(uint16_t base, uint16_t a) { return base && a >= base && a < base + 0x20; }
@@ -316,8 +322,8 @@ SID_HOT uint8_t SidMachine::ioRead(uint16_t a)
       if (flatIo) return reg < 0x2F ? vic_[reg] : 0xFF;
       switch (reg)
       {
-         case 0x11: return (uint8_t)((vic_[0x11] & 0x7F) | ((line_ >> 1) & 0x80));
-         case 0x12: return (uint8_t)line_;
+         case 0x11: loopReadUntil(cycle_ + cyclesPerLine_ - lineCycle_); return (uint8_t)((vic_[0x11] & 0x7F) | ((line_ >> 1) & 0x80));
+         case 0x12: loopReadUntil(cycle_ + cyclesPerLine_ - lineCycle_); return (uint8_t)line_;
          case 0x19: return (uint8_t)(vicIrq_ | 0x70 | ((vicIrq_ & vic_[0x1A] & 0x0F) ? 0x80 : 0));
          case 0x1A: return (uint8_t)(vic_[0x1A] | 0xF0);
          case 0x1E: case 0x1F: return 0;
@@ -329,14 +335,19 @@ SID_HOT uint8_t SidMachine::ioRead(uint16_t a)
       const uint8_t reg = a & 0x1F;
       if (inSid(sid2_, a) || inSid(sid3_, a)) return 0;  // no image kept for the extra chips yet
       if (flatIo) return sid_[reg];                     // the read-only registers too: what a flat memory answers
-      if (reg == 0x1B) return fixedReads ? 3 : synth_.osc3(cycle_);
-      if (reg == 0x1C) return fixedReads ? 0 : synth_.env3(cycle_);
+      if (reg == 0x1B || reg == 0x1C)
+      {
+         if (fixedReads) return reg == 0x1B ? 3 : 0;
+         loopReadUntil(cycle_);   // the oscillator and envelope move every cycle
+         return reg == 0x1B ? synth_.osc3(cycle_) : synth_.env3(cycle_);
+      }
       return sid_[reg];
    }
    if (a < 0xDC00) return mem_.color[a & 0x3FF] & 0x0F;
    if (a < 0xDE00)
    {
       if (flatIo) return ciaImage_[(a >> 8) & 1][a & 0x0F];
+      if ((a & 0x0F) >= M6526_REG_TALO && (a & 0x0F) <= M6526_REG_TODHR) loopReadUntil(cycle_);  // timers and TOD count
       ciaSel_ = (uint8_t)(1 + ((a >> 8) & 1));  // the CIA tick supplies the byte
       return 0;
    }
@@ -354,13 +365,20 @@ SID_HOT void SidMachine::ioWrite(uint16_t a, uint8_t v)
    if (a < 0xD400)
    {
       const uint8_t reg = a & 0x3F;
-      if (reg == 0x19) { vicIrq_ &= (uint8_t)~v; return; }
+      if (reg == 0x19)
+      {
+         if (vicIrq_ & v) loop_.dirty = true;
+         vicIrq_ &= (uint8_t)~v;
+         return;
+      }
+      if (vic_[reg] != v) loop_.dirty = true;
       vic_[reg] = v;
       if (reg == 0x11 || reg == 0x12) rasterCmp_ = (uint16_t)(vic_[0x12] | ((vic_[0x11] & 0x80) << 1));
       return;
    }
    if (a < 0xD800)
    {
+      loop_.dirty = true;
       // The SID answers every $20 bytes of $D400-$D7FF; tunes do write through the mirrors.
       if (!inSid(sid2_, a) && !inSid(sid3_, a))
       {
@@ -371,8 +389,23 @@ SID_HOT void SidMachine::ioWrite(uint16_t a, uint8_t v)
       record(a, v);
       return;
    }
-   if (a < 0xDC00) { mem_.color[a & 0x3FF] = v & 0x0F; return; }
-   if (a < 0xDE00) { ciaImage_[(a >> 8) & 1][a & 0x0F] = v; ciaSel_ = (uint8_t)(1 + ((a >> 8) & 1)); return; }
+   if (a < 0xDC00)
+   {
+      if (mem_.color[a & 0x3FF] != (v & 0x0F)) loop_.dirty = true;
+      mem_.color[a & 0x3FF] = v & 0x0F;
+      return;
+   }
+   if (a < 0xDE00)
+   {
+      // Only an ICR write that leaves the mask as it is, with nothing pending, changes nothing.
+      const m6526_int_t &i = ((a >> 8) & 1) ? cia2_.intr : cia1_.intr;
+      const uint8_t mask = (v & 0x80) ? (uint8_t)(i.imr1 | (v & 0x1F)) : (uint8_t)(i.imr1 & ~v & 0x1F);
+      if ((a & 0x0F) != M6526_REG_ICR || mask != i.imr1 || i.imr != i.imr1 || (i.icr & i.imr1 & 0x1F)) loop_.dirty = true;
+      ciaImage_[(a >> 8) & 1][a & 0x0F] = v;
+      ciaSel_ = (uint8_t)(1 + ((a >> 8) & 1));
+      return;
+   }
+   loop_.dirty = true;
    // The driver's marker store is told from a tune's own write to the same address by
    // where it comes from: a second or third SID can sit at $DFE0-$DFFF.
    if (a == DRIVER_MARKER && (cpu_.PC >> 8) == driverPage_)
@@ -396,7 +429,11 @@ SID_HOT void SidMachine::tick()
    {
       // The port registers, through the 6510 model; with flatIo a read answers what
       // was last stored there, as a flat memory does ($00 reads $00, not the DDR's $2F).
-      if (!rw) portImage_[addr] = M6502_GET_DATA(pins_);
+      if (!rw)
+      {
+         if (portImage_[addr] != M6502_GET_DATA(pins_)) loop_.dirty = true;
+         portImage_[addr] = M6502_GET_DATA(pins_);
+      }
       else if ((cpu_.PC >> 8) != driverPage_) portReads_++;
       pins_ = m6510_iorq(&cpu_, pins_);
       if (rw && flatIo) { M6502_SET_DATA(pins_, portImage_[addr]); }
@@ -414,21 +451,32 @@ SID_HOT void SidMachine::tick()
    if (ciaSel_ == 2) p2 |= M6526_CS;
    p1 = m6526_tick(&cia1_, p1);
    p2 = m6526_tick(&cia2_, p2);
-   if (rw && ciaSel_ == 1) { M6502_SET_DATA(pins_, M6526_GET_DATA(p1)); }
-   if (rw && ciaSel_ == 2) { M6502_SET_DATA(pins_, M6526_GET_DATA(p2)); }
-   if (logRead && readCount_ < readCap_) reads_[readCount_++] = SidRead{cycle_, cpu_.PC, addr, M6502_GET_DATA(pins_)};
+   if (rw && ciaSel_)
+   {
+      const uint8_t d = M6526_GET_DATA(ciaSel_ == 1 ? p1 : p2);
+      M6502_SET_DATA(pins_, d);
+      if ((addr & 0x0F) == M6526_REG_ICR && d) loop_.dirty = true;   // the read cleared what it returned
+   }
+   if (cia1_.ta.t_out || cia1_.tb.t_out || cia2_.ta.t_out || cia2_.tb.t_out) loop_.dirty = true;
+   if (logRead)
+   {
+      if (readCount_ < readCap_) reads_[readCount_++] = SidRead{cycle_, cpu_.PC, addr, M6502_GET_DATA(pins_)};
+      loopReadUntil(cycle_);   // a skipped iteration would leave its reads out of the log
+   }
 
    // VIC: the raster counter and its interrupt, nothing else.
    if (++lineCycle_ >= cyclesPerLine_)
    {
       lineCycle_ = 0;
       if (++line_ >= linesPerFrame_) line_ = 0;
-      if (line_ == rasterCmp_) vicIrq_ |= 1;
+      if (line_ == rasterCmp_) { vicIrq_ |= 1; loop_.dirty = true; }
    }
 
    const bool irq = (p1 & M6526_IRQ) || (vicIrq_ & vic_[0x1A] & 0x0F);
    const bool nmi = p2 & M6526_IRQ;
-   pins_ = (pins_ & ~(M6502_IRQ | M6502_NMI)) | (irq ? M6502_IRQ : 0) | (nmi ? M6502_NMI : 0);
+   const uint64_t lines = (irq ? M6502_IRQ : 0) | (nmi ? M6502_NMI : 0);
+   if ((pins_ ^ lines) & (M6502_IRQ | M6502_NMI)) loop_.dirty = true;
+   pins_ = (pins_ & ~(M6502_IRQ | M6502_NMI)) | lines;
    cycle_++;
 }
 
@@ -442,6 +490,13 @@ SID_HOT void SidMachine::tick()
 // write keeps the cycle it had. An interrupt line the CPU will not act on holds still too: an
 // IRQ under SEI, or an NMI whose edge was already taken, stays asserted until the tune
 // acknowledges it ($DC0D, $DD0D or $D019).
+//
+// A loop of the tune's own is skipped the same way once it is seen to repeat. An iteration that
+// changed no memory or chip state, saw no underflow, raster latch or interrupt line move, and came
+// back to the loop's top with the same registers in as many cycles as the one before, starts and
+// ends in the same state, so the next one does the same: whole iterations are skipped up to the
+// next event, or up to the cycle an I/O value the iteration read changes ($D011/$D012 at the end
+// of the line; a CIA timer, TOD, OSC3 or ENV3 at once, so a loop that reads them is ticked).
 
 static constexpr uint32_t IdleMargin = 8;
 
@@ -476,14 +531,20 @@ static bool ciaSpan(const m6526_t &c, uint32_t &span)
    return true;
 }
 
-// The cycles from here that can be skipped, a multiple of the idle loop's 3; 0 when the CPU is
-// not at the top of the loop or something is about to happen.
-uint32_t SidMachine::idleSpan(uint32_t limit) const
+// No interrupt about to be taken: nothing in the CPU's pipelines, and an asserted line is one the
+// CPU will not act on.
+bool SidMachine::linesQuiet() const
 {
-   if (!(pins_ & M6502_SYNC) || M6502_GET_ADDR(pins_) != idleAddr_) return 0;
-   if (cpu_.irq_pip || cpu_.nmi_pip || cpu_.brk_flags) return 0;
-   if ((pins_ & M6502_IRQ) && !(cpu_.P & M6502_IF)) return 0;
-   if ((pins_ & M6502_NMI) && !(cpu_.PINS & M6502_NMI)) return 0;  // an edge the CPU has not seen yet
+   if (cpu_.irq_pip || cpu_.nmi_pip || cpu_.brk_flags) return false;
+   if ((pins_ & M6502_IRQ) && !(cpu_.P & M6502_IF)) return false;
+   if ((pins_ & M6502_NMI) && !(cpu_.PINS & M6502_NMI)) return false;  // an edge the CPU has not seen yet
+   return true;
+}
+
+// The cycles from here, at most limit, that end IdleMargin short of the next event; 0 when a chip
+// is in a state the skip cannot carry forward.
+uint32_t SidMachine::eventSpan(uint32_t limit) const
+{
    uint32_t span = limit;
    if (!ciaSpan(cia1_, span) || !ciaSpan(cia2_, span)) return 0;
    if (rasterCmp_ < linesPerFrame_)
@@ -494,10 +555,62 @@ uint32_t SidMachine::idleSpan(uint32_t limit) const
       if (until <= IdleMargin) return 0;
       if (until - IdleMargin < span) span = until - IdleMargin;
    }
-   return span / 3 * 3;
+   return span;
 }
 
-void SidMachine::skipIdle(uint32_t cycles)
+// At the fetch of the driver's JMP idle: the cycles that can be skipped, a multiple of its 3.
+uint32_t SidMachine::idleSpan(uint32_t limit) const
+{
+   return linesQuiet() ? eventSpan(limit) / 3 * 3 : 0;
+}
+
+void SidMachine::loopVisit(bool quiet)
+{
+   LoopTrack &t = loop_;
+   t.at = cycle_;
+   t.a = cpu_.A; t.x = cpu_.X; t.y = cpu_.Y; t.s = cpu_.S; t.p = cpu_.P;
+   t.quiet = quiet;
+   t.dirty = false;
+   t.ioUntil = cycle_ + 0x40000000u;   // no read yet: no bound short of the event's
+}
+
+// At any other instruction fetch, from the one at 'from': follows the loop the CPU may be in, and
+// at its top returns the cycles of the whole iterations that can be skipped (and skips them).
+uint32_t SidMachine::loopSpan(uint16_t pc, uint16_t from, uint32_t limit)
+{
+   LoopTrack &t = loop_;
+   if (pc != t.pc)
+   {
+      // A jump back by less than 128 bytes names a new top, unless the current one was visited in
+      // the last 256 cycles: an inner loop keeps it against its outer loop and its calls.
+      if (pc <= from && from - pc < 128 && (t.pc == 0xFFFF || cycle_ - t.at > 256))
+      {
+         t.pc = pc;
+         t.period = 0;
+         loopVisit(linesQuiet());
+      }
+      return 0;
+   }
+   if (cycle_ == t.at) return 0;   // back at the top straight after a skip: this fetch is ticked
+   const uint32_t period = cycle_ - t.at;
+   const bool quiet = linesQuiet();
+   uint32_t skip = 0;
+   if (!t.dirty && quiet && t.quiet && period == t.period && period <= 128 &&
+       cpu_.A == t.a && cpu_.X == t.x && cpu_.Y == t.y && cpu_.S == t.s && cpu_.P == t.p)
+   {
+      uint32_t span = eventSpan(limit);
+      const int32_t io = (int32_t)(t.ioUntil - cycle_);
+      if (io <= 0) span = 0;
+      else if ((uint32_t)io < span) span = (uint32_t)io;
+      skip = span / period * period;
+      if (skip) skipCycles(skip);
+   }
+   t.period = period;
+   loopVisit(quiet);
+   return skip;
+}
+
+void SidMachine::skipCycles(uint32_t cycles)
 {
    for (m6526_t *c : {&cia1_, &cia2_})
    {
@@ -516,8 +629,15 @@ SID_HOT void SidMachine::runFrame()
 {
    for (uint32_t n = cyclesPerFrame(); n;)
    {
-      const uint32_t skip = fastIdle ? idleSpan(n) : 0;
-      if (skip) { skipIdle(skip); n -= skip; }
+      uint32_t skip = 0;
+      if (fastIdle && (pins_ & M6502_SYNC))
+      {
+         const uint16_t pc = M6502_GET_ADDR(pins_);
+         if (pc == idleAddr_) { skip = idleSpan(n); if (skip) skipCycles(skip); }
+         else skip = loopSpan(pc, lastFetch_, n);
+         lastFetch_ = pc;
+      }
+      if (skip) n -= skip;
       else { tick(); n--; }
    }
 }

@@ -102,8 +102,9 @@ public:
    uint32_t mirrorWrites() const { return mirrorWrites_; }  // SID #1 writes made through $D420-$D7FF
    uint32_t portReads() const { return portReads_; }        // the tune's own reads of $00/$01 (not the driver's)
    bool zeroRegsAtPlay = false;  // experiment: enter play with A=X=Y=0, as siddump does
-   // runFrame skips the cycles the 6502 spends in the driver's idle loop up to the next
-   // event that can end it. Off, every cycle is ticked: the reference the harness compares with.
+   // runFrame skips the cycles the 6502 spends in the driver's idle loop, or in a loop of the
+   // tune's that repeats unchanged, up to the next event that can end it. Off, every cycle is
+   // ticked: the reference the harness compares with.
    bool fastIdle = true;
    uint32_t idleCyclesSkipped() const { return skipped_; }  // since start(): what fastIdle saved
    // The driver's marker stores go into the write buffer too, as writes to DRIVER_MARKER,
@@ -125,7 +126,12 @@ private:
    static uint8_t bankFor(uint16_t addr);
    void record(uint16_t a, uint8_t v);
    uint32_t idleSpan(uint32_t limit) const;
-   void skipIdle(uint32_t cycles);
+   uint32_t loopSpan(uint16_t pc, uint16_t from, uint32_t limit);
+   uint32_t eventSpan(uint32_t limit) const;
+   bool linesQuiet() const;
+   void loopVisit(bool quiet);
+   void loopReadUntil(uint32_t until) { if ((int32_t)(until - loop_.ioUntil) < 0) loop_.ioUntil = until; }
+   void skipCycles(uint32_t cycles);
 
    SidMachineMem mem_{};
    bool ntsc_ = false;
@@ -157,4 +163,18 @@ private:
    uint32_t writeCap_ = 0, writeCount_ = 0;
    bool writeOverflow_ = false;
    uint32_t cycle_ = 0, playCalls_ = 0, skipped_ = 0;
+
+   // The loop the CPU may be in, as runFrame follows it: its top, and the state at the last
+   // fetch there. dirty and ioUntil describe the iteration since.
+   struct LoopTrack
+   {
+      uint32_t at = 0, period = 0;   // cycle of the last visit; the iteration before it
+      uint32_t ioUntil = 0;          // an I/O value the iteration read holds until this cycle
+      uint16_t pc = 0xFFFF;
+      uint8_t a = 0, x = 0, y = 0, s = 0, p = 0;
+      bool quiet = false;            // no interrupt about to be taken at the last visit
+      bool dirty = true;             // the iteration changed memory or chip state
+   };
+   LoopTrack loop_{};
+   uint16_t lastFetch_ = 0;
 };
