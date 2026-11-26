@@ -76,9 +76,12 @@ FLASHMEM bool SidMachine::load(const SidHeader &h)
 // The pseudo-KERNAL: RTS everywhere a tune might stray into, plus the vectors
 // and the interrupt entry and exit sequences at the addresses tunes jump to.
 // A play routine ripped from a program's own IRQ handler often leaves through
-// JMP $EA31 or $EA81 instead of RTS; while the driver is inside play, that exit
-// drops the JSR return address and continues in the driver, so its own frame
+// JMP $EA31, $EA7E or $EA81 instead of RTS; while the driver is inside play, that
+// exit drops the JSR return address and continues in the driver, so its own frame
 // unwinds. Outside play (a tune running its own IRQ) it is the plain KERNAL exit.
+// Every entry into the KERNAL's IRQ body, $EA31 and the $EA34 and $EA7B that tunes
+// also jump to, reaches $EA7E's read of $DC0D, as the real one does: a handler that
+// relies on it to acknowledge CIA 1 would otherwise be interrupted again at once.
 FLASHMEM void SidMachine::buildRoms()
 {
    memset(mem_.kernal, 0x60, 0x2000);
@@ -88,7 +91,9 @@ FLASHMEM void SidMachine::buildRoms()
       uint8_t *p = k + (addr - 0xE000);
       for (uint8_t b : bytes) *p++ = b;
    };
-   put(0xEA31, {0x4C, 0x81, 0xEA});                                     // JMP $EA81: the IRQ body is skipped
+   put(0xEA31, {0x4C, 0x7E, 0xEA});                                     // JMP $EA7E: the IRQ body is skipped
+   put(0xEA34, {0x4C, 0x7E, 0xEA});
+   put(0xEA7B, {0x4C, 0x7E, 0xEA});
    put(0xEA7E, {0xAD, 0x0D, 0xDC});                                     // LDA $DC0D, falls into $EA81, as in the KERNAL
    put(0xFEBC, {0x4C, 0x81, 0xEA});                                     // the NMI exit: same pulls, same handling
    put(0xEA81, {0xAD, (uint8_t)inPlayAddr_, (uint8_t)(inPlayAddr_ >> 8), // LDA inPlay

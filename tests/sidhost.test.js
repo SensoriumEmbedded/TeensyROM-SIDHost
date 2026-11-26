@@ -123,6 +123,24 @@ test('a play routine that leaves through the KERNAL exit still counts and unwind
   got.rows.forEach((regs, i) => assert.equal(regs[0], i + 1, `row ${i}`));
 });
 
+test('a tune\'s own IRQ handler that leaves through the KERNAL reads $DC0D there, as on a C64', { skip }, () => {
+  harness();
+  // play 0: init points $0314 at a handler that counts into $D400 and jumps into the KERNAL's
+  // IRQ body without acknowledging CIA 1. Each entry the real KERNAL has, $EA31, $EA34 and
+  // $EA7B, reaches its $DC0D read, so the timer interrupts once a period, not again at once.
+  const handler = 0x1010, count = 0x1031;
+  for (const exit of [0xEA31, 0xEA34, 0xEA7B]) {
+    const file = makePsid({ play: 0, speed: 0b11,
+      initCode: [0xA9, handler & 0xFF, 0x8D, 0x14, 0x03, 0xA9, handler >> 8, 0x8D, 0x15, 0x03, 0x60],
+      playCode: [0xEE, count & 0xFF, count >> 8, 0xAD, count & 0xFF, count >> 8, 0x8D, 0x00, 0xD4,
+        0x4C, exit & 0xFF, exit >> 8] });
+    const ran = spawnSync(harness(), [file, '-n', '50', '--rows', 'frames', '--trace'], { encoding: 'utf8' });
+    assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+    const writes = ran.stdout.split(/\r?\n/).filter((l) => / d400 /i.test(l)).length;
+    assert.ok(writes >= 40 && writes <= 80, `exit $${exit.toString(16)}: ${writes} writes in 50 frames`);
+  }
+});
+
 test('the trace lists every SID write with its cycle, in order', { skip }, () => {
   harness();
   const ran = spawnSync(harness(), [makePsid(), '-n', '2', '--trace'], { encoding: 'utf8' });
