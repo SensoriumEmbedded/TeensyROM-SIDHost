@@ -439,7 +439,9 @@ SID_HOT void SidMachine::tick()
 // count and the raster counter only advances, those cycles can be added up instead of ticked.
 // The skip stops IdleMargin cycles short of the next event (a timer underflow, the raster
 // compare line, the end of the frame), so the event itself is ticked as before and every SID
-// write keeps the cycle it had.
+// write keeps the cycle it had. An interrupt line the CPU will not act on holds still too: an
+// IRQ under SEI, or an NMI whose edge was already taken, stays asserted until the tune
+// acknowledges it ($DC0D, $DD0D or $D019).
 
 static constexpr uint32_t IdleMargin = 8;
 
@@ -456,7 +458,11 @@ static bool timerSteady(const m6526_timer_t &t, bool counts, bool &running)
 static bool ciaSpan(const m6526_t &c, uint32_t &span)
 {
    const m6526_int_t &i = c.intr;
-   if (i.pip || i.ir_now || i.irq || i.imr != i.imr1 || (i.icr & i.imr1 & 0x1F)) return false;
+   if (i.imr != i.imr1) return false;
+   // A held interrupt: its flag re-enters the pipeline every cycle, so pip and ir_now keep
+   // the same values until the ICR is read.
+   if (i.irq ? !(i.icr & i.imr1 & 0x1F) || i.pip != 1 || !i.ir_now
+             : i.pip || i.ir_now || (i.icr & i.imr1 & 0x1F)) return false;
    bool ta, tb;
    // Timer B counting timer A underflows sits still while A does not underflow.
    if (!timerSteady(c.ta, M6526_TA_INMODE_PHI2(c.ta.cr), ta) || !timerSteady(c.tb, M6526_TB_INMODE_PHI2(c.tb.cr), tb)) return false;
@@ -475,7 +481,9 @@ static bool ciaSpan(const m6526_t &c, uint32_t &span)
 uint32_t SidMachine::idleSpan(uint32_t limit) const
 {
    if (!(pins_ & M6502_SYNC) || M6502_GET_ADDR(pins_) != idleAddr_) return 0;
-   if ((pins_ & (M6502_IRQ | M6502_NMI)) || cpu_.irq_pip || cpu_.nmi_pip || cpu_.brk_flags) return 0;
+   if (cpu_.irq_pip || cpu_.nmi_pip || cpu_.brk_flags) return 0;
+   if ((pins_ & M6502_IRQ) && !(cpu_.P & M6502_IF)) return 0;
+   if ((pins_ & M6502_NMI) && !(cpu_.PINS & M6502_NMI)) return 0;  // an edge the CPU has not seen yet
    uint32_t span = limit;
    if (!ciaSpan(cia1_, span) || !ciaSpan(cia2_, span)) return 0;
    if (rasterCmp_ < linesPerFrame_)

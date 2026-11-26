@@ -36,7 +36,7 @@ function harness() {
 // A PSID v2 whose init stores the song number and sets the volume, and whose
 // play counts calls into $D400 and echoes the song into $D401.
 // initCode and playCode, up to 16 and 32 bytes, replace the counter's init and play.
-function makePsid({ magic = 'PSID', load = 0x1000, loadInHeader = true, speed = 0b10, songs = 2, play = load + 0x10, init = load, kernalExit = false, sid2 = 0, initCode = null, playCode = null } = {}) {
+function makePsid({ magic = 'PSID', load = 0x1000, loadInHeader = true, speed = 0b10, songs = 2, play = load + 0x10, init = load, kernalExit = false, sid2 = 0, initCode = null, playCode = null, moreCode = [] } = {}) {
   const header = Buffer.alloc(0x7C);
   header.write(magic, 0, 'latin1');
   header.writeUInt16BE(sid2 ? 3 : 2, 4);
@@ -54,7 +54,7 @@ function makePsid({ magic = 'PSID', load = 0x1000, loadInHeader = true, speed = 
   header.writeUInt16BE(0x0004, 0x76); // PAL
   const lo = (a) => a & 0xFF, hi = (a) => a >> 8;
   const song = load + 0x30, count = load + 0x31;
-  const code = Buffer.alloc(0x32, 0xEA);
+  const code = Buffer.alloc(0x32 + moreCode.length, 0xEA);  // moreCode from load + $32
   Buffer.from([
     0x8D, lo(song), hi(song),        // init: STA song
     0xA9, 0x0F, 0x8D, 0x18, 0xD4,    //       LDA #$0F  STA $D418
@@ -70,6 +70,7 @@ function makePsid({ magic = 'PSID', load = 0x1000, loadInHeader = true, speed = 
   if (initCode) Buffer.from(initCode).copy(code, 0);
   if (playCode) Buffer.from(playCode).copy(code, 0x10);
   code[0x30] = 0; code[0x31] = 0;    // song, count
+  Buffer.from(moreCode).copy(code, 0x32);
   const prefix = loadInHeader ? Buffer.alloc(0) : Buffer.from([lo(load), hi(load)]);
   const file = path.join(dir, `t${Math.random().toString(36).slice(2)}.sid`);
   fs.writeFileSync(file, Buffer.concat([header, prefix, code]));
@@ -154,20 +155,59 @@ test('the trace lists every SID write with its cycle, in order', { skip }, () =>
   assert.ok(cycles[1] >= 19656 && cycles[1] < 2 * 19656, `first play write lands in the second frame: ${cycles[1]}`);
 });
 
+// 50 frames with --trace: the SID writes, and the cycles the idle skip saved.
+function idleTrace(file, args) {
+  const out = spawnSync(harness(), [file, '-n', '50', '--trace', ...args], { encoding: 'utf8' }).stdout;
+  const skipped = Number(/^# (\d+) idle cycles skipped$/m.exec(out)?.[1]);
+  return { writes: out.split(/\r?\n/).filter((l) => l && !l.startsWith('#')), skipped };
+}
+
 test('skipping the idle loop moves no SID write by a cycle, on the raster and on the CIA timer', { skip }, () => {
   harness();
+  const file = makePsid();
   for (const song of ['0', '1']) {
-    const trace = (extra) => {
-      const out = spawnSync(harness(), [makePsid(), '-a', song, '-n', '50', '--trace', ...extra], { encoding: 'utf8' }).stdout;
-      const skipped = Number(/^# (\d+) idle cycles skipped$/m.exec(out)?.[1]);
-      return { writes: out.split(/\r?\n/).filter((l) => l && !l.startsWith('#')), skipped };
-    };
-    const fast = trace([]);
-    const slow = trace(['--no-fast-idle']);
+    const fast = idleTrace(file, ['-a', song]);
+    const slow = idleTrace(file, ['-a', song, '--no-fast-idle']);
     assert.ok(fast.writes.length > 50, `song ${song}: ${fast.writes.length} writes`);
     assert.ok(fast.skipped > 0, `song ${song}: the fast run skipped nothing`);
     assert.equal(slow.skipped, 0, `song ${song}`);
     assert.deepEqual(fast.writes, slow.writes, `song ${song}`);
+  }
+});
+
+test('an interrupt line held where the CPU ignores it does not stop the idle skip', { skip }, () => {
+  harness();
+  const lo = (a) => a & 0xFF, hi = (a) => a >> 8;
+  const more = 0x1032, count = 0x1031;
+  // Code blocks placed one after another from 'more'; each block gets every block's address.
+  const layout = (...blocks) => {
+    const at = [];
+    blocks.reduce((a, b) => { at.push(a); return a + b([]).length; }, more);
+    return blocks.flatMap((b) => b(at));
+  };
+  // CIA 2 timer A, $4000 cycles, as an NMI through the KERNAL's $0318.
+  const nmiSetup = (handler) => [0xA9, 0x00, 0x8D, 0x04, 0xDD, 0xA9, 0x40, 0x8D, 0x05, 0xDD,
+    0xA9, lo(handler), 0x8D, 0x18, 0x03, 0xA9, hi(handler), 0x8D, 0x19, 0x03,
+    0xA9, 0x81, 0x8D, 0x0D, 0xDD, 0xA9, 0x11, 0x8D, 0x0E, 0xDD];
+  const cases = {
+    // The NMI handler writes once and never reads $DD0D, so the line stays low after its
+    // edge; play goes on every frame.
+    'held NMI': makePsid({ initCode: [0x4C, lo(more), hi(more)], moreCode: layout(
+      (at) => [0x8D, 0x30, 0x10, 0xA9, 0x0F, 0x8D, 0x18, 0xD4, ...nmiSetup(at[1]), 0x60],
+      () => [0x48, 0xA9, 0x55, 0x8D, 0x02, 0xD4, 0x68, 0x40]) }),
+    // play 0: the tune's IRQ handler sets I in the stacked flags and leaves through $EA81
+    // without reading $DC0D, so CIA 1 holds the IRQ under SEI from then on; a CIA 2 NMI
+    // that is acknowledged keeps writing.
+    'held IRQ under SEI': makePsid({ play: 0, speed: 0b11, initCode: [0x4C, lo(more), hi(more)], moreCode: layout(
+      (at) => [0xA9, lo(at[1]), 0x8D, 0x14, 0x03, 0xA9, hi(at[1]), 0x8D, 0x15, 0x03, ...nmiSetup(at[2]), 0x60],
+      () => [0xBA, 0xBD, 0x04, 0x01, 0x09, 0x04, 0x9D, 0x04, 0x01, 0x4C, 0x81, 0xEA],
+      () => [0x48, 0xEE, lo(count), hi(count), 0xAD, lo(count), hi(count), 0x8D, 0x00, 0xD4, 0xAD, 0x0D, 0xDD, 0x68, 0x40]) }),
+  };
+  for (const [name, file] of Object.entries(cases)) {
+    const fast = idleTrace(file, []), slow = idleTrace(file, ['--no-fast-idle']);
+    assert.ok(fast.writes.length > 40, `${name}: ${fast.writes.length} writes`);
+    assert.ok(fast.skipped > 40 * 19656, `${name}: only ${fast.skipped} cycles skipped in 50 frames`);
+    assert.deepEqual(fast.writes, slow.writes, name);
   }
 });
 
