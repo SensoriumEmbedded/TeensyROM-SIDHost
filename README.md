@@ -37,10 +37,10 @@ tunes are open.
 
 The host is overlaid onto the core's minimal sketch and includes its `Common/`
 headers (`ISRs.c`, `DMAControl.c`, `VMRegistry.h` and others), so a build needs a
-core checkout. `CORE_PIN` names the core commit this was last verified against:
-the tip of a core branch, `sid-host-hook`, which is not yet in the core's `main`.
+core checkout. `CORE_PIN` names the core commit this was last verified against.
 Launching a tune from the menu (Shift+S on a `.sid`) needs a core firmware with
-that key; Return still plays it in the menu's own player.
+that key, which the core's `main` has had since PR #123; Return still plays it
+in the menu's own player.
 
 ```
 set TR_CORE=C:\path\to\TeensyROM
