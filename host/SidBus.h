@@ -457,7 +457,7 @@ namespace SidPlayer
    // Ends a pause with the queued calls moved later, so the next one is due leadArm from now
    // and the rest keep their spacing. Returns how far they moved (mod 2^32, as every time here
    // is), for the caller's own clock; 0 with an empty ring.
-   static FLASHMEM uint32_t resume(uint32_t leadArm)
+   static MASKEDRUN uint32_t resume(uint32_t leadArm)
    {
       __disable_irq();
       uint32_t moved = 0;
@@ -476,7 +476,7 @@ namespace SidPlayer
    // False when the ring is full. `base`, the time the frame's cycle 0 is due, comes back moved
    // later if the player could not start the frame's first call in time: from an empty ring the
    // snoop may be in a hold of its own (SoloRoomArm), otherwise the call needs its lead and grant.
-   static FLASHMEM bool queue(const SidFrame *frame, uint32_t &base)
+   static MASKEDRUN bool queue(const SidFrame *frame, uint32_t &base)
    {
       __disable_irq();
       const bool room = Count < 2;
@@ -500,7 +500,7 @@ namespace SidPlayer
 
    // Whether a hold is in progress, or the next queued call is due within arm cycles of now and
    // the player is not held off or paused (a paused player's next call is overdue, and waits anyway).
-   static FLASHMEM bool busySoon(uint32_t arm)
+   static MASKEDRUN bool busySoon(uint32_t arm)
    {
       __disable_irq();
       const bool soon = Holding || (!HoldOff && !CallsOff && HaveNext && (int32_t)(NextDue - ARM_DWT_CYCCNT) < (int32_t)arm);
