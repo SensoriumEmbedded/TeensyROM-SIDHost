@@ -177,4 +177,6 @@ private:
    };
    LoopTrack loop_{};
    uint16_t lastFetch_ = 0;
+   uint32_t lastIdle_ = 0;   // cycle of the last fetch of the driver's JMP idle
+   bool looping_ = false;    // loop_ is followed: the CPU has stayed away from the idle a while
 };

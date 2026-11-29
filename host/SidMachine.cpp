@@ -202,6 +202,8 @@ FLASHMEM void SidMachine::begin(uint8_t song0)
    skipped_ = 0;
    loop_ = LoopTrack{};
    lastFetch_ = 0;
+   lastIdle_ = cycle_;
+   looping_ = false;
    clearWrites();
    m6526_init(&cia1_);
    m6526_init(&cia2_);
@@ -457,7 +459,7 @@ SID_HOT void SidMachine::tick()
       M6502_SET_DATA(pins_, d);
       if ((addr & 0x0F) == M6526_REG_ICR && d) loop_.dirty = true;   // the read cleared what it returned
    }
-   if (cia1_.ta.t_out || cia1_.tb.t_out || cia2_.ta.t_out || cia2_.tb.t_out) loop_.dirty = true;
+   if (looping_ && (cia1_.ta.t_out || cia1_.tb.t_out || cia2_.ta.t_out || cia2_.tb.t_out)) loop_.dirty = true;
    if (logRead)
    {
       if (readCount_ < readCap_) reads_[readCount_++] = SidRead{cycle_, cpu_.PC, addr, M6502_GET_DATA(pins_)};
@@ -475,7 +477,7 @@ SID_HOT void SidMachine::tick()
    const bool irq = (p1 & M6526_IRQ) || (vicIrq_ & vic_[0x1A] & 0x0F);
    const bool nmi = p2 & M6526_IRQ;
    const uint64_t lines = (irq ? M6502_IRQ : 0) | (nmi ? M6502_NMI : 0);
-   if ((pins_ ^ lines) & (M6502_IRQ | M6502_NMI)) loop_.dirty = true;
+   if (looping_ && ((pins_ ^ lines) & (M6502_IRQ | M6502_NMI))) loop_.dirty = true;
    pins_ = (pins_ & ~(M6502_IRQ | M6502_NMI)) | lines;
    cycle_++;
 }
@@ -497,8 +499,13 @@ SID_HOT void SidMachine::tick()
 // ends in the same state, so the next one does the same: whole iterations are skipped up to the
 // next event, or up to the cycle an I/O value the iteration read changes ($D011/$D012 at the end
 // of the line; a CIA timer, TOD, OSC3 or ENV3 at once, so a loop that reads them is ticked).
+// Following a loop costs time on every fetch and cycle, so it starts only once the CPU has stayed
+// away from the driver's idle for LoopAfter cycles: a play call shorter than that never pays for
+// it. Over HVSC, 5000 loses the fewest skips of the values tried (2000 picks up a play call's
+// inner loop and holds it past the wait that follows; 20000 misses waits inside play calls).
 
 static constexpr uint32_t IdleMargin = 8;
+static constexpr uint32_t LoopAfter = 5000;
 
 // A timer that only counts or only sits: no load, underflow or start/stop in its pipeline.
 // running says which of the two it is.
@@ -633,8 +640,15 @@ SID_HOT void SidMachine::runFrame()
       if (fastIdle && (pins_ & M6502_SYNC))
       {
          const uint16_t pc = M6502_GET_ADDR(pins_);
-         if (pc == idleAddr_) { skip = idleSpan(n); if (skip) skipCycles(skip); }
-         else skip = loopSpan(pc, lastFetch_, n);
+         if (pc == idleAddr_)
+         {
+            lastIdle_ = cycle_;
+            looping_ = false;
+            skip = idleSpan(n);
+            if (skip) skipCycles(skip);
+         }
+         else if (looping_) skip = loopSpan(pc, lastFetch_, n);
+         else if (cycle_ - lastIdle_ > LoopAfter) { looping_ = true; loop_ = LoopTrack{}; }
          lastFetch_ = pc;
       }
       if (skip) n -= skip;

@@ -256,6 +256,35 @@ test("a loop of the tune's own that repeats unchanged is skipped, and one that r
   }
 });
 
+test("a loop the tune comes back to between the driver's idles is followed again each time", { skip }, () => {
+  harness();
+  const lo = (a) => a & 0xFF, hi = (a) => a >> 8;
+  const count = 0x1031, more = 0x1032;
+  // Every eighth play call waits in a loop of its own for two raster latches, about two frames,
+  // then returns to the driver's idle. 'busy' adds a memory write to the poll, so that loop never
+  // repeats unchanged: the difference in cycles skipped is the loop's alone.
+  const tune = (busy) => {
+    const poll = [0xAD, 0x19, 0xD0, ...busy, 0x4A];
+    const wait = [...poll, 0x90, 0x100 - (poll.length + 2), 0xA9, 0x01, 0x8D, 0x19, 0xD0, 0xCA];
+    const loop = [...wait, 0xD0, 0x100 - (wait.length + 2)];
+    return makePsid({ speed: 0b11, playCode: [0x4C, lo(more), hi(more)], moreCode: [
+      0xEE, lo(count), hi(count), 0xAD, lo(count), hi(count), 0x8D, 0x02, 0xD4,
+      0x29, 0x07, 0xD0, 2 + loop.length, 0xA2, 0x02, ...loop, 0x60] });
+  };
+  const runs = {};
+  for (const [name, busy] of [['steady', []], ['busy', [0xE6, 0xFB]]]) {
+    const file = tune(busy);
+    const fast = idleTrace(file, []), slow = idleTrace(file, ['--no-fast-idle']);
+    assert.ok(fast.writes.length > 30, `${name}: ${fast.writes.length} writes`);
+    assert.deepEqual(fast.writes, slow.writes, name);
+    runs[name] = fast;
+  }
+  // About five waits in 50 frames, each followed once the CPU has been away from the idle a while
+  // and skipped up to its latch: well over the one wait a single start would give.
+  const gained = runs.steady.skipped - runs.busy.skipped;
+  assert.ok(gained >= 3 * 10000, `the waits gained only ${gained} cycles`);
+});
+
 // The --calls listing: F <frame> <startCycle> <calls> <writes>, C <at> <span> <count>, W <offset> <addr> <value>.
 function callWrites(out) {
   const got = [];
