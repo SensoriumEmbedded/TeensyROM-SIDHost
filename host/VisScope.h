@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //
 // The oscilloscope view: a lane per voice, its waveform over two periods scaled by its envelope
-// (SidScope.h), from a SID model the host feeds with the writes as they are played. The lanes
-// are plot cells in the RAM character set, which the host points the VIC at while this view
+// (SidScope.h) and through the filter if the voice is routed to it, from a SID model the host
+// feeds with the writes as they are played. The lanes are plot cells in the RAM character set, which the host points the VIC at while this view
 // shows; the labels use codes below $40, which keep their ROM shapes there, and the plot's
 // glyphs. Beside each lane: the voice's name with ring and sync as letters, and under it its four
 // waveforms, every other column; selected ones are lit. A released voice's lane and name are in
@@ -30,6 +30,9 @@ namespace VisScope
    static SidPlot Plot;
    static SidTraceKey Traced[3];   // what each lane was last drawn from
    static uint8_t TracedLanes;     // bit v: Traced[v] is what lane v shows
+   static uint32_t ClockHz = 985248;   // the real machine's: the chip's filter cutoff is in its Hz
+
+   static FLASHMEM void setClock(uint32_t clockHz) { ClockHz = clockHz; }
 
    static FLASHMEM void init(const SidPlotMem &mem)
    {
@@ -49,12 +52,18 @@ namespace VisScope
    static FLASHMEM void frame(const SidState &s, SidCanvas &c)
    {
       uint8_t ys[SidTraceWidth];
+      SidTraceFilter filter;
+      filter.clockHz = ClockHz;
+      filter.cutoff = s.cutoff();
+      filter.resonance = s.resonance();
+      filter.routing = s.filtered();
+      filter.mode = s.mode();
       for (uint8_t v = 0; v < 3; v++)
       {
-         const SidTraceKey key = sidTraceKey(Model, v);
+         const SidTraceKey key = sidTraceKey(Model, v, &filter);
          if (!(TracedLanes & (1 << v)) || key != Traced[v])
          {
-            sidTrace(Model, v, ys);
+            sidTrace(Model, v, ys, &filter);
             Plot.draw(v, ys);
             Traced[v] = key;
             TracedLanes |= (uint8_t)(1 << v);

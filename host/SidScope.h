@@ -12,35 +12,59 @@
 // whose combinations read 0, the AND of their parts on an 8580. Noise combined with anything, and
 // no waveform, draw flat on either: the chips put out next to nothing.
 //
+// A voice routed through the filter, with a pass band chosen, draws as the filter puts it out
+// (SidFilter.h), with the cutoff set against the trace's own rate of 124 samples a period: it
+// rounds, spikes or rings as the voice sounds. A bass voice with a high cutoff draws all but
+// unfiltered. The filter's state cannot carry over from frame to frame, since each trace starts at
+// phase 0: a tone starts from the state its period comes back to, as if it had always played, and
+// noise, or a ringed voice whose source never comes round with it, from the state a pass over the
+// same samples leaves. Routed with no pass band chosen, a
+// voice draws unfiltered, though the chip puts out nothing for it.
+//
 // Plain C++17: the native tests compile it too. The caller owns the buffers.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 #include "SidCanvas.h"
+#include "SidFilter.h"
 #include "SidSynth.h"
 
 enum : uint16_t { SidTraceWidth = 248 };
 enum : uint8_t { SidTraceHeight = 16 };
+
+// SID 1's filter registers, and the clock the chip runs at, which puts the cutoff against a
+// voice's pitch.
+struct SidTraceFilter
+{
+   uint32_t clockHz;
+   uint16_t cutoff;                    // 11 bits
+   uint8_t resonance, routing, mode;   // $D417's high and low four bits; $D418's high four
+   // Whether voice v draws through the filter: routed to it, with a pass band chosen.
+   bool filters(uint8_t v) const { return ((routing >> v) & 1) && (mode & SidFilter::Pass); }
+};
+
 // Voice v's trace as the model's registers and envelope level are now: SidTraceWidth samples,
 // each a pixel row from 0 (top) to SidTraceHeight - 1, the voice's output scaled by its
-// envelope about the middle.
-void sidTrace(const SidSynth &model, uint8_t v, uint8_t out[SidTraceWidth]);
+// envelope about the middle, through the filter if `filter` routes it there.
+void sidTrace(const SidSynth &model, uint8_t v, uint8_t out[SidTraceWidth], const SidTraceFilter *filter = nullptr);
 
 // What voice v's trace is drawn from: two equal keys draw the same trace, so a held note need
 // not be traced again. The phase is not part of it; a trace always starts at phase 0.
 struct SidTraceKey
 {
    uint32_t noise;
-   uint16_t freq, pw, srcFreq;
-   uint8_t control, level, srcControl;
+   uint16_t freq, pw, srcFreq, cutoff;
+   uint8_t control, level, srcControl, resonance, mode;
    bool operator==(const SidTraceKey &o) const
    {
-      return noise == o.noise && freq == o.freq && pw == o.pw && srcFreq == o.srcFreq && control == o.control &&
-             level == o.level && srcControl == o.srcControl;
+      return noise == o.noise && freq == o.freq && pw == o.pw && srcFreq == o.srcFreq && cutoff == o.cutoff &&
+             control == o.control && level == o.level && srcControl == o.srcControl && resonance == o.resonance &&
+             mode == o.mode;
    }
    bool operator!=(const SidTraceKey &o) const { return !(*this == o); }
 };
-SidTraceKey sidTraceKey(const SidSynth &model, uint8_t v);
+// The filter's registers are part of it only for a voice the filter draws.
+SidTraceKey sidTraceKey(const SidSynth &model, uint8_t v, const SidTraceFilter *filter = nullptr);
 
 // SidPlot's buffers: cells, sent and stage are SidPlot::Bytes each.
 struct SidPlotMem { uint8_t *cells, *sent, *stage; };

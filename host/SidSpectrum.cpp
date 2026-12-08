@@ -12,19 +12,10 @@
 
 namespace
 {
-   enum : uint8_t { Lp = 0x10, Bp = 0x20, Hp = 0x40, Voice3Off = 0x80 };   // $D418's high bits
-   constexpr float Pi = 3.14159265f;
-   constexpr float CutoffMinHz = 30, CutoffMaxHz = 12000;
+   enum : uint8_t { Voice3Off = 0x80 };   // in $D418
    constexpr float DcOffset = 0.25f;   // the mixer's, which a volume write moves: volume digis
    // cos and sin of 2 pi / Size, to start the table's recurrence.
    constexpr double Cos1 = 0.9999811752826011, Sin1 = 0.006135884649154475;
-
-   // sin(x) for 0 <= x <= pi / 2, to about 1e-4.
-   FLASHMEM float sinApprox(float x)
-   {
-      const float x2 = x * x;
-      return x * (1 - x2 / 6 * (1 - x2 / 20 * (1 - x2 / 42)));
-   }
 
    // log2(x) for x > 0, to about 0.005: the exponent, and a quadratic over the mantissa.
    FLASHMEM float log2Approx(float x)
@@ -60,7 +51,7 @@ FLASHMEM void SidSpectrum::reset(uint32_t cycle, uint32_t clockHz)
    rate_ = (float)clockHz / cps_;
    next_ = cycle;
    fresh_ = 0;
-   ic1_ = ic2_ = 0;
+   filter_.ic1 = filter_.ic2 = 0;
    cutoffLo_ = cutoffHi_ = routing_ = mode_ = 0;
    const float binHz = rate_ / Size;
    for (uint8_t b = 0; b < Bands; b++)
@@ -97,15 +88,8 @@ FLASHMEM void SidSpectrum::write(uint8_t reg, uint8_t value)
       case 0x18: mode_ = value; return;
       default: return;
    }
-   const float hz = CutoffMinHz + ((cutoffHi_ << 3) | cutoffLo_) * ((CutoffMaxHz - CutoffMinHz) / 2047);
-   // The cutoff stops short of half the rate, where the tangent grows without bound; that is
-   // above the top band.
-   const float limit = rate_ * 0.45f, x = Pi * (hz < limit ? hz : limit) / rate_;
-   const float g = sinApprox(x) / sinApprox(Pi / 2 - x);
-   k_ = 1.4f - (routing_ >> 4) * (0.9f / 15);
-   a1_ = 1 / (1 + g * (g + k_));
-   a2_ = g * a1_;
-   a3_ = g * a2_;
+   // The cutoff stops short of half the rate, above the top band.
+   filter_.set((uint16_t)((cutoffHi_ << 3) | cutoffLo_), (uint8_t)(routing_ >> 4), rate_);
 }
 
 FLASHMEM float SidSpectrum::sample(const SidSynth &model)
@@ -119,13 +103,7 @@ FLASHMEM float SidSpectrum::sample(const SidSynth &model)
       if (routed) filtered += out;
       else direct += out;
    }
-   // A state-variable filter in its trapezoidal (zero-delay feedback) form: stable at any cutoff
-   // below half the rate, where the simpler Chamberlin form is not.
-   const float v3 = filtered - ic2_, band = a1_ * ic1_ + a2_ * v3, low = ic2_ + a2_ * ic1_ + a3_ * v3;
-   ic1_ = 2 * band - ic1_;
-   ic2_ = 2 * low - ic2_;
-   const float high = filtered - k_ * band - low;
-   const float through = ((mode_ & Lp) ? low : 0) + ((mode_ & Bp) ? band : 0) + ((mode_ & Hp) ? high : 0);
+   const float through = filter_.step(filtered, mode_);
    return (direct + through + DcOffset) * (mode_ & 0x0F) * (1.0f / 15);
 }
 

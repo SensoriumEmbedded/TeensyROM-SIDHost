@@ -603,10 +603,11 @@ test('a frequency register reads as the note the real chip sounds', { skip }, ()
   assert.match(ran.stdout, /^PASS: notes/);
 });
 
-test('the scope draws each voice from the model and sends what changed', { skip }, () => {
+test('the scope draws each voice from the model, through the filter when routed, and sends what changed', { skip }, () => {
   const exe = path.join(dir, 'scope');
   const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
-    path.join(import.meta.dirname, 'scope_test.cpp'), path.join(HOST_DIR, 'SidScope.cpp'), path.join(HOST_DIR, 'SidSynth.cpp')], { encoding: 'utf8' });
+    path.join(import.meta.dirname, 'scope_test.cpp'), path.join(HOST_DIR, 'SidScope.cpp'), path.join(HOST_DIR, 'SidSynth.cpp'),
+    path.join(HOST_DIR, 'SidFilter.cpp')], { encoding: 'utf8' });
   assert.equal(built.status, 0, built.stderr);
   const ran = spawnSync(exe, { encoding: 'utf8' });
   assert.equal(ran.status, 0, ran.stderr);
@@ -636,7 +637,8 @@ test('playback speed steps as the menu player does and retimes the calls, not th
 test('the spectrum puts each tone in its band at its level, through the filter and volume', { skip }, () => {
   const exe = path.join(dir, 'spectrum');
   const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
-    path.join(import.meta.dirname, 'spectrum_test.cpp'), path.join(HOST_DIR, 'SidSpectrum.cpp'), path.join(HOST_DIR, 'SidSynth.cpp')], { encoding: 'utf8' });
+    path.join(import.meta.dirname, 'spectrum_test.cpp'), path.join(HOST_DIR, 'SidSpectrum.cpp'), path.join(HOST_DIR, 'SidSynth.cpp'),
+    path.join(HOST_DIR, 'SidFilter.cpp')], { encoding: 'utf8' });
   assert.equal(built.status, 0, built.stderr);
   const ran = spawnSync(exe, { encoding: 'utf8' });
   assert.equal(ran.status, 0, ran.stderr);

@@ -25,6 +25,7 @@
 // compile it too. The caller owns the buffers.
 #pragma once
 #include <stdint.h>
+#include "SidFilter.h"
 #include "SidSynth.h"
 
 // samples, re and im are Size floats each, cosine Size / 2 + 1.
@@ -71,7 +72,7 @@ private:
    uint8_t cps_ = 1;
    uint16_t lo_[Bands]{}, hi_[Bands]{};   // each band's bins
    uint8_t cutoffLo_ = 0, cutoffHi_ = 0, routing_ = 0, mode_ = 0;
-   float k_ = 1, a1_ = 0, a2_ = 0, a3_ = 0, ic1_ = 0, ic2_ = 0;   // the filter: damping, gains, state
+   SidFilter filter_;
 };
 
 // Bars from band levels: Steps of height, eight to a row as the ROM's bar characters go. A bar

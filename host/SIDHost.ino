@@ -886,6 +886,7 @@ FLASHMEM void setup()
    VisSpectrum::Spectrum.init(SidSpectrumMem{spectrum, spectrum + SidSpectrum::Size, spectrum + 2 * SidSpectrum::Size,
                                              spectrum + 3 * SidSpectrum::Size});
    VisRoll::setClock((TimingVidTODClks & rvtcNTSC) ? NtscClockHz : PalClockHz);
+   VisScope::setClock((TimingVidTODClks & rvtcNTSC) ? NtscClockHz : PalClockHz);
    LoadTune();
 
    // The cartridge: 8 KB at ROML, served from RAM because the PHI2 ISR may not read flash.

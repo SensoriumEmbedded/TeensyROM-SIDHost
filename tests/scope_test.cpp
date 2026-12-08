@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
-// The scope (host/SidScope.h): trace shapes from the model's registers, the plotter's cells,
-// and the spans its diff hands the bus, against a copy of the C64's character set.
-// Build: c++ -std=gnu++17 -I host tests/scope_test.cpp host/SidScope.cpp host/SidSynth.cpp
+// The scope (host/SidScope.h): trace shapes from the model's registers, through the filter for a
+// routed voice, the plotter's cells, and the spans its diff hands the bus, against a copy of the
+// C64's character set.
+// Build: c++ -std=gnu++17 -I host tests/scope_test.cpp host/SidScope.cpp host/SidSynth.cpp host/SidFilter.cpp
 #undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
@@ -184,6 +185,194 @@ static void keys()
    assert(sidTraceKey(s, 1) != sidTraceKey(t, 1));
 }
 
+enum : uint32_t { PalHz = 985248 };
+
+static uint8_t rowMin(const uint8_t *ys) { uint8_t m = 255; for (uint16_t i = 0; i < W; i++) m = ys[i] < m ? ys[i] : m; return m; }
+static uint8_t rowMax(const uint8_t *ys) { uint8_t m = 0; for (uint16_t i = 0; i < W; i++) m = ys[i] > m ? ys[i] : m; return m; }
+
+// The filter's state after `periods` periods of a square wave from (ic1, ic2).
+static void squarePeriods(SidFilter &f, unsigned periods, uint16_t period)
+{
+   for (unsigned i = 0; i < periods * period; i++) f.step(i % period < period / 3 ? 100.0f : -100.0f, SidFilter::Lp);
+}
+
+// A routed voice draws as the filter puts it out; anything else draws as it did before the filter.
+static void filtered()
+{
+   uint8_t ys[W], plain[W];
+
+   // Not routed, or routed with no pass band: the plain trace, byte for byte, for each kind of trace.
+   static const uint8_t Controls[] = {0x20, 0x40, 0x80, 0x00, 0x20 | SidSynth::Test};
+   for (const uint8_t control : Controls)
+   {
+      const SidSynth s = voiceOn(0, control, 0x1000, 0x300);
+      trace(s, 0, plain);
+      SidTraceFilter f{PalHz, 0x100, 15, 0x06, SidFilter::Lp | SidFilter::Hp};   // voices 2 and 3 routed
+      sidTrace(s, 0, ys, &f);
+      assert(memcmp(ys, plain, W) == 0);
+      f.routing = 0x01;
+      f.mode = 0x80 | 0x0F;   // voice 3 off and the volume, no pass band
+      sidTrace(s, 0, ys, &f);
+      assert(memcmp(ys, plain, W) == 0);
+   }
+
+   // Low pass with the cutoff far above a 50 Hz pulse: within a row of the plain trace, but for the
+   // two samples after each edge, which it rounds.
+   SidSynth s = voiceOn(0, 0x40, 0x0353);
+   trace(s, 0, plain);
+   SidTraceFilter f{PalHz, 0x7FF, 0, 0x01, SidFilter::Lp};
+   sidTrace(s, 0, ys, &f);
+   for (uint16_t i = 0; i < W; i++)
+   {
+      const uint16_t sinceEdge = i % (W / 4);
+      if (sinceEdge >= 2) assert(ys[i] + 1 >= plain[i] && ys[i] <= plain[i] + 1);
+   }
+   assert(memcmp(ys, plain, W) != 0);
+
+   // Low pass far below a pulse's pitch: only its mean is left, in the middle.
+   s = voiceOn(0, 0x40, 0x4000);
+   f.cutoff = 0;
+   sidTrace(s, 0, ys, &f);
+   assert(rowMin(ys) >= Mid - 1 && rowMax(ys) <= Mid + 1);
+
+   // High pass far below the pitch takes the mean out: a pulse low for 3/4 of each period draws
+   // its low part at the bottom plain, and through the filter at its distance below the mean, a
+   // quarter of the swing under the middle.
+   s = voiceOn(0, 0x40, 0x4000, 0xC00);
+   trace(s, 0, plain);
+   unsigned atBottom = 0;
+   for (uint16_t i = 0; i < W; i++) atBottom += plain[i] == Bottom;
+   assert(atBottom == 3 * W / 4);
+   f.mode = SidFilter::Hp;
+   sidTrace(s, 0, ys, &f);
+   assert(rowMax(ys) <= Mid + 5 && rowMin(ys) == Top);
+
+   // Band pass on a saw: a swing both ways after each reset, then it settles to the middle.
+   s = voiceOn(0, 0x20, 0x1000);
+   f = {PalHz, 0x0A0, 15, 0x01, SidFilter::Bp};
+   sidTrace(s, 0, ys, &f);
+   assert(rowMax(ys) == Bottom && rowMin(ys) <= Mid - 4 && ys[W / 2 - 1] >= Mid - 1 && ys[W / 2 - 1] <= Mid + 1);
+
+   // Resonance: a low pass near a pulse's edges rings past the plain trace's top and bottom, so it
+   // leaves them for a few samples after each edge.
+   s = voiceOn(0, 0x40, 0x1000);
+   f = {PalHz, 0x200, 15, 0x01, SidFilter::Lp};
+   sidTrace(s, 0, ys, &f);
+   unsigned off = 0;
+   for (uint16_t i = W / 4 + 8; i < W / 2; i++) off += ys[i] != Top;
+   assert(off > 0);
+   f.resonance = 0;
+   sidTrace(s, 0, plain, &f);
+   assert(memcmp(ys, plain, W) != 0);
+
+   // A tone's two periods draw the same: the filter starts from the state its period returns to,
+   // not from rest, which would draw the first period settling.
+   static const struct { uint8_t control; uint16_t freq, cutoff; uint8_t resonance, mode; } Periodic[] = {
+      {0x40, 0x1000, 0x200, 15, SidFilter::Lp}, {0x20, 0x4000, 0x000, 0, SidFilter::Lp},
+      {0x10, 0x0800, 0x080, 8, SidFilter::Bp}, {0x40, 0x0400, 0x040, 0, SidFilter::Hp}};
+   for (const auto &c : Periodic)
+   {
+      s = voiceOn(0, c.control, c.freq);
+      f = {PalHz, c.cutoff, c.resonance, 0x01, c.mode};
+      sidTrace(s, 0, ys, &f);
+      assert(memcmp(ys, ys + W / 2, W / 2) == 0);
+   }
+   // Ringed: with its source at its own frequency, the same; at 1.5 times it, the trace's two
+   // periods differ, and the filter starts where the whole trace comes round to. Its start then
+   // matches a trace started from rest and run twice over, the second time.
+   f = {PalHz, 0x100, 15, 0x04, SidFilter::Lp};
+   s = voiceOn(2, 0x10 | SidSynth::Ring, 0x1000);
+   s.write(7, 0x00, 6000);
+   s.write(8, 0x10, 6000);
+   sidTrace(s, 2, ys, &f);
+   assert(memcmp(ys, ys + W / 2, W / 2) == 0);
+   s.write(8, 0x18, 6001);
+   sidTrace(s, 2, plain);
+   assert(memcmp(plain, plain + W / 2, W / 2) != 0);
+   sidTrace(s, 2, ys, &f);
+   {
+      uint8_t raw[W];
+      for (uint16_t i = 0; i < W; i++) raw[i] = (uint8_t)(128 + (((int)Bottom - plain[i]) * 255 / Bottom - 128));
+      SidFilter g;
+      g.set(f.cutoff, f.resonance, (float)0x1000 * PalHz * (W / 2) / (1 << 24));
+      for (unsigned pass = 0; pass < 40; pass++)
+         for (uint16_t i = 0; i < W; i++) g.step((float)raw[i] - 128, f.mode);
+      const float y = g.step((float)raw[0] - 128, f.mode);
+      const int a = y >= 127 ? 127 : y <= -128 ? -128 : (int)(y < 0 ? y - 0.5f : y + 0.5f);
+      assert(ys[0] + 1 >= (uint8_t)(((127 - a) * SidTraceHeight) >> 8) && ys[0] <= (uint8_t)(((127 - a) * SidTraceHeight) >> 8) + 1);
+   }
+
+   // Every trace stays inside the lane, at any setting.
+   for (unsigned round = 0; round < 400; round++)
+   {
+      s = voiceOn(0, (uint8_t)(0x10 << (round % 4)), (uint16_t)(round * 163 + 1), (uint16_t)(round * 9));
+      f = {round & 1 ? (uint32_t)PalHz : 1022727u, (uint16_t)(round * 37 % 2048), (uint8_t)(round % 16), 0x01, (uint8_t)(0x10 << (round % 3) | (round & 0x40))};
+      sidTrace(s, 0, ys, &f);
+      assert(rowMax(ys) < SidTraceHeight);
+   }
+
+   // Noise: the same state draws the same, and a low cutoff narrows its swing.
+   s = voiceOn(0, 0x80, 0x8000);
+   f = {PalHz, 0x7FF, 0, 0x01, SidFilter::Lp};
+   sidTrace(s, 0, plain, &f);
+   sidTrace(s, 0, ys, &f);
+   assert(memcmp(ys, plain, W) == 0);
+   f.cutoff = 0x020;
+   sidTrace(s, 0, ys, &f);
+   assert(rowMax(ys) - rowMin(ys) < rowMax(plain) - rowMin(plain));
+
+   // The steady state: one more period from it comes back to it, at a cutoff near the period's
+   // rate and far below it, where the solve's double matters.
+   static const struct { uint16_t cutoff; uint8_t resonance; float rate; } Steady[] = {
+      {0x200, 15, 124 * 250.0f}, {0x000, 0, 124 * 4000.0f}, {0x7FF, 15, 124 * 60.0f}};
+   for (const auto &c : Steady)
+   {
+      SidFilter g;
+      g.set(c.cutoff, c.resonance, c.rate);
+      squarePeriods(g, 1, 124);
+      g.steady(124);
+      const float ic1 = g.ic1, ic2 = g.ic2;
+      squarePeriods(g, 1, 124);
+      assert(g.ic1 > ic1 - 0.01f && g.ic1 < ic1 + 0.01f && g.ic2 > ic2 - 0.01f && g.ic2 < ic2 + 0.01f);
+      // Without it, the start is far from where the input settles at a low cutoff.
+      SidFilter cold;
+      cold.set(c.cutoff, c.resonance, c.rate);
+      squarePeriods(cold, 200, 124);
+      assert(cold.ic2 > ic2 - 0.1f && cold.ic2 < ic2 + 0.1f);
+   }
+
+   // The key: an unrouted voice's ignores the filter's registers, a routed one's follows them, but
+   // not at level 0 or with no waveform, where it draws flat whatever the filter does.
+   {
+      SidTraceFilter a{PalHz, 0x100, 4, 0x01, SidFilter::Lp}, b = a;
+      b.cutoff = 0x300;
+      SidSynth quiet = voiceOn(0, 0x20, 0x1000);
+      quiet.voice[0].level = 0;
+      assert(sidTraceKey(quiet, 0, &a) == sidTraceKey(quiet, 0, &b));
+      quiet = voiceOn(0, 0x00, 0x1000);
+      assert(sidTraceKey(quiet, 0, &a) == sidTraceKey(quiet, 0, &b));
+   }
+   s = voiceOn(0, 0x20, 0x1000);
+   SidTraceFilter a{PalHz, 0x100, 4, 0x02, SidFilter::Lp}, b = a;
+   b.cutoff = 0x101;
+   b.resonance = 5;
+   b.mode = SidFilter::Hp;
+   assert(sidTraceKey(s, 0, &a) == sidTraceKey(s, 0, &b) && sidTraceKey(s, 0, &a) == sidTraceKey(s, 0));
+   a.routing = b.routing = 0x01;
+   b = a;
+   b.cutoff = 0x101;
+   assert(sidTraceKey(s, 0, &a) != sidTraceKey(s, 0, &b));
+   b = a;
+   b.resonance = 5;
+   assert(sidTraceKey(s, 0, &a) != sidTraceKey(s, 0, &b));
+   b = a;
+   b.mode = SidFilter::Lp | SidFilter::Bp;
+   assert(sidTraceKey(s, 0, &a) != sidTraceKey(s, 0, &b));
+   b = a;
+   b.mode = SidFilter::Lp | 0x8F;   // voice 3 off and the volume: not what it draws from
+   assert(sidTraceKey(s, 0, &a) == sidTraceKey(s, 0, &b));
+}
+
 static uint8_t cells[SidPlot::Bytes], sentCells[SidPlot::Bytes], stage[SidPlot::Bytes];
 static SidSpan spans[4096];
 static uint8_t charset[0x800];   // the C64's character set at $2000, as the spans leave it
@@ -314,6 +503,7 @@ int main()
 {
    traces();
    keys();
+   filtered();
    plotter();
    printf("PASS: scope\n");
    return 0;

@@ -29,21 +29,47 @@ static FLASHMEM uint64_t phaseStep(uint16_t freq, uint32_t window)
    return (((uint64_t)freq << (25 + StepFraction)) + d - 1) / d;
 }
 
-// An output byte scaled by the envelope about the middle, as the chip's DAC centers it, to a row.
-static FLASHMEM uint8_t rowOf(uint8_t out, uint8_t level)
+// An output byte scaled by the envelope about the middle, as the chip's DAC centers it: -128 to 127.
+static FLASHMEM int32_t levelOf(uint8_t out, uint8_t level) { return ((int32_t)out - 128) * level / 255; }
+static FLASHMEM uint8_t rowAt(int32_t a) { return (uint8_t)(((127 - a) * SidTraceHeight) >> 8); }
+
+// Rows from the samples of a filtered trace, which hold each level plus 128, at rateHz. The input
+// repeats every `period` samples, or never at 0. Pass 1 leaves the state the input left; pass 2
+// reads the samples again and writes the rows over them.
+static FLASHMEM void filterTrace(uint8_t out[SidTraceWidth], const SidTraceFilter &f, float rateHz, uint16_t period)
 {
-   const int32_t a = ((int32_t)out - 128) * level / 255;
-   return (uint8_t)(((127 - a) * SidTraceHeight) >> 8);
+   SidFilter filter;
+   filter.set(f.cutoff, f.resonance, rateHz);
+   const uint16_t first = period ? period : (uint16_t)SidTraceWidth;
+   for (uint16_t i = 0; i < first; i++) filter.step((float)out[i] - 128, f.mode);
+   if (period) filter.steady(period);
+   for (uint16_t i = 0; i < SidTraceWidth; i++)
+   {
+      const float y = filter.step((float)out[i] - 128, f.mode);
+      out[i] = rowAt(y >= 127 ? 127 : y <= -128 ? -128 : (int32_t)(y < 0 ? y - 0.5f : y + 0.5f));
+   }
 }
 
 // osc() reads the voice's registers, its accumulator, its noise register and its ring source's
 // accumulator. A copy of the model gets those set for each sample and is asked.
-FLASHMEM void sidTrace(const SidSynth &model, uint8_t v, uint8_t out[SidTraceWidth])
+FLASHMEM void sidTrace(const SidSynth &model, uint8_t v, uint8_t out[SidTraceWidth], const SidTraceFilter *filter)
 {
    SidSynth s = model;
    SidSynth::Voice &x = s.voice[v];
    SidSynth::Voice &src = s.voice[SidSynth::source(v)];
    const uint8_t level = x.level;
+   const bool filtered = filter && filter->filters(v);
+   const auto put = [&](uint16_t i, uint8_t osc)
+   {
+      const int32_t a = levelOf(osc, level);
+      out[i] = filtered ? (uint8_t)(a + 128) : rowAt(a);
+   };
+   // A flat line is a constant input to the filter, which repeats every sample.
+   const auto flat = [&](uint8_t osc)
+   {
+      for (uint16_t i = 0; i < SidTraceWidth; i++) put(i, osc);
+      if (filtered) filterTrace(out, *filter, (float)filter->clockHz / CyclesPerNoiseSample, 1);
+   };
    const bool test = x.control & SidSynth::Test;
    const uint8_t waves = x.control >> 4;
    if (waves == 8)
@@ -53,13 +79,14 @@ FLASHMEM void sidTrace(const SidSynth &model, uint8_t v, uint8_t out[SidTraceWid
       {
          const uint32_t clocks = test ? 0 : (uint32_t)(((uint64_t)i * CyclesPerNoiseSample * x.freq + 0x80000) >> 20);
          for (; clocked < clocks; clocked++) x.noise = SidSynth::clockNoise(x.noise);
-         out[i] = rowOf(s.osc(v), level);
+         put(i, s.osc(v));
       }
+      if (filtered) filterTrace(out, *filter, (float)filter->clockHz / CyclesPerNoiseSample, 0);
       return;
    }
    if (!sidTraceTone(waves, s.chip))
    {
-      memset(out, rowOf(128, level), SidTraceWidth);
+      flat(128);
       return;
    }
    // Two periods over the width: phase steps 2^25 / SidTraceWidth a sample at the window's
@@ -70,7 +97,7 @@ FLASHMEM void sidTrace(const SidSynth &model, uint8_t v, uint8_t out[SidTraceWid
    if (test || !window)
    {
       x.acc = src.acc = 0;
-      memset(out, rowOf(s.osc(v), level), SidTraceWidth);
+      flat(s.osc(v));
       return;
    }
    const uint64_t xStep = phaseStep(x.freq, window);
@@ -87,20 +114,35 @@ FLASHMEM void sidTrace(const SidSynth &model, uint8_t v, uint8_t out[SidTraceWid
       }
       else x.acc = (uint32_t)(((i * xStep) >> StepFraction) & 0xFFFFFF);
       src.acc = (uint32_t)(srcAcc & 0xFFFFFF);
-      out[i] = rowOf(s.osc(v), level);
+      put(i, s.osc(v));
    }
+   if (!filtered) return;
+   // Two of the window's periods across the trace: its rate is SidTraceWidth / 2 samples a period.
+   // Ringed without sync, the source's bit 23 must come round too: the output repeats every period
+   // when the source makes whole periods in one, every two when it does in two, else not at all.
+   uint16_t period = SidTraceWidth / 2;
+   if ((x.control & SidSynth::Ring) && !sync && srcStep)
+      period = src.freq % x.freq == 0 ? period : (2u * src.freq) % x.freq == 0 ? SidTraceWidth : 0;
+   filterTrace(out, *filter, (float)window * filter->clockHz * (SidTraceWidth / 2) / (1 << 24), period);
 }
 
 // Only what the voice's waveform reads: a vibrato on a voice with no waveform, or a pulse-width
 // sweep on a saw, traces nothing new.
-FLASHMEM SidTraceKey sidTraceKey(const SidSynth &model, uint8_t v)
+FLASHMEM SidTraceKey sidTraceKey(const SidSynth &model, uint8_t v, const SidTraceFilter *filter)
 {
    const SidSynth::Voice &x = model.voice[v], &src = model.voice[SidSynth::source(v)];
    SidTraceKey k{};
    k.control = x.control;
    k.level = x.level;
    const uint8_t waves = x.control >> 4;
-   if (waves != 8 && !sidTraceTone(waves, model.chip)) return k;
+   if (waves != 8 && !sidTraceTone(waves, model.chip)) return k;   // flat in the middle, filtered or not
+   // At level 0 every sample is 0, and so is what the filter makes of it.
+   if (filter && filter->filters(v) && x.level)
+   {
+      k.cutoff = filter->cutoff;
+      k.resonance = filter->resonance;
+      k.mode = filter->mode & SidFilter::Pass;
+   }
    k.freq = x.freq;
    if (waves & 4) k.pw = x.pw;
    if (waves == 8) k.noise = x.noise;
