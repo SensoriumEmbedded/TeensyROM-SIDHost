@@ -247,6 +247,12 @@ test("a loop of the tune's own that repeats unchanged is skipped, and one that r
     'OSC3 poll': [own([0xA9, 0x10, 0x8D, 0x0F, 0xD4, 0xA9, 0x21, 0x8D, 0x12, 0xD4],
       edge([0xAD, 0x1B, 0xD4], [0xC9, 0xF0], 0x90, 0xB0)), 0],
     'memory counter': [own([], { code: (top) => [0xE6, 0xFB, 0xD0, 0xFC, ...tail(top)] }), 0],
+    // A VIC register and color RAM counted up in a loop that changes nothing else; play writes
+    // the count to the SID.
+    'VIC counter': [own([0x58], { psid: { playCode: [0xAD, 0x21, 0xD0, 0x8D, 0x02, 0xD4, 0x60] },
+      code: (top) => [0xEE, 0x21, 0xD0, 0x4C, top & 0xFF, top >> 8] }), 0],
+    'color RAM counter': [own([0x58], { psid: { playCode: [0xAD, 0x00, 0xD8, 0x8D, 0x02, 0xD4, 0x60] },
+      code: (top) => [0xEE, 0x00, 0xD8, 0x4C, top & 0xFF, top >> 8] }), 0],
   };
   for (const [name, [file, frames]] of Object.entries(cases)) {
     const fast = idleTrace(file, []), slow = idleTrace(file, ['--no-fast-idle']);
