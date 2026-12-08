@@ -291,6 +291,85 @@ test("a loop the tune comes back to between the driver's idles is followed again
   assert.ok(gained >= 3 * 10000, `the waits gained only ${gained} cycles`);
 });
 
+test('a counted loop is skipped up to its last iteration, and one whose body uses the count is not', { skip }, () => {
+  harness();
+  const lo = (a) => a & 0xFF, hi = (a) => a >> 8;
+  const more = 0x1032, count = 0x1031, table = 0x1800;
+  const bump = [0xEE, lo(count), hi(count), 0xAD, lo(count), hi(count), 0x8D, 0x02, 0xD4];
+  // As in the steady-loop test: init jumps here and never returns; the loop runs from 'top'.
+  const own = (setup, loop, psid = {}) => {
+    const top = more + 5 + setup.length;
+    return makePsid({ initCode: [0x4C, lo(more), hi(more)], ...psid,
+      moreCode: [0xA9, 0x0F, 0x8D, 0x18, 0xD4, ...setup, ...loop(top)] });
+  };
+  // Loads the count, runs the count op and branch alone, then writes.
+  const delay = (load, n, count, branch) => (top) => [load, n, count, branch, 0xFD, ...bump, 0x4C, lo(top), hi(top)];
+  // Poranek_Piernika's loop: A and $FC shift out to 0 in eight iterations, then only Y moves.
+  // $FC goes to the SID after it.
+  const shifts = (top) => [0xA9, 0xA5, 0x85, 0xFC, 0xA0, 0x00, 0x4A, 0x66, 0xFC, 0x88, 0xD0, 0xFA,
+    0xA5, 0xFC, 0x8D, 0x03, 0xD4, ...bump, 0x4C, lo(top), hi(top)];
+  // ORA table,X counted down from $40: nothing changes until X reaches 3, whose entry the setup
+  // made $55, so a skip on the count alone would leave it out of A, which goes to the SID.
+  const indexed = (top) => [0xA9, 0x00, 0xA2, 0x40, 0x1D, lo(table), hi(table), 0xCA, 0xD0, 0xFA,
+    0x8D, 0x03, 0xD4, ...bump, 0x4C, lo(top), hi(top)];
+  // X counted down from $FF: BMI skips the ORA while the count is negative, then the ORA sets A,
+  // which goes to the SID, so a skip on the count alone would leave A at 0.
+  const signed = (top) => [0xA9, 0x00, 0xA2, 0xFF, 0x30, 0x02, 0x09, 0x01, 0xCA, 0xD0, 0xF9,
+    0x8D, 0x03, 0xD4, ...bump, 0x4C, lo(top), hi(top)];
+  // Y stepped in a body counted on X: Y goes to the SID, so a skip on X alone would leave it short.
+  const both = (top) => [0xA0, 0x00, 0xA2, 0x40, 0xC8, 0xCA, 0xD0, 0xFC,
+    0x8C, 0x03, 0xD4, ...bump, 0x4C, lo(top), hi(top)];
+  // As 'indexed', but the loop reads the table at its first entry, and every play call flips that
+  // ORA between absolute and absolute,X: a scan made before a flip must not answer after it.
+  const flipSetup = [0x58, 0xA9, 0x55, 0x8D, lo(table + 3), hi(table + 3)];
+  const ora = more + 5 + flipSetup.length + 4;
+  const flipped = (top) => [0xA9, 0x00, 0xA2, 0x40, 0x0D, lo(table), hi(table), 0xCA, 0xD0, 0xFA,
+    0x8D, 0x03, 0xD4, ...bump, 0x4C, lo(top), hi(top)];
+  const flip = { playCode: [0xAD, lo(ora), hi(ora), 0x49, 0x10, 0x8D, lo(ora), hi(ora), 0x60] };
+  const cases = {
+    'DEX BNE': [own([0x58], delay(0xA2, 0x80, 0xCA, 0xD0)), 40],
+    'DEX BNE from 0': [own([0x58], delay(0xA2, 0x00, 0xCA, 0xD0)), 40],
+    'DEX BNE from 1': [own([0x58], delay(0xA2, 0x01, 0xCA, 0xD0)), 0],
+    'DEX BNE from 2': [own([0x58], delay(0xA2, 0x02, 0xCA, 0xD0)), 1],
+    'INY BNE': [own([0x58], delay(0xA0, 0x80, 0xC8, 0xD0)), 40],
+    'DEY BPL': [own([0x58], delay(0xA0, 0x7F, 0x88, 0x10)), 40],
+    'INX BMI': [own([0x58], delay(0xA2, 0x80, 0xE8, 0x30)), 40],
+    // The count op at $10FD: the branch's target is a page back from the instruction after it.
+    'DEX BNE across a page': [own([0x58, ...Array(0x10FB - (more + 6)).fill(0xEA)], delay(0xA2, 0x80, 0xCA, 0xD0)), 40],
+    'counted body': [own([0x58], shifts), 40],
+    'body indexed by the count': [own([0x58, 0xA9, 0x55, 0x8D, lo(table + 3), hi(table + 3)], indexed), 0],
+    'body branching on the count': [own([0x58], signed), 0],
+    'body stepping the other register': [own([0x58], both), 0],
+    'body rewritten between visits': [own(flipSetup, flipped, flip), 5],
+  };
+  for (const [name, [file, frames]] of Object.entries(cases)) {
+    const fast = idleTrace(file, []), slow = idleTrace(file, ['--no-fast-idle']);
+    assert.ok(fast.writes.length > 40, `${name}: ${fast.writes.length} writes`);
+    assert.deepEqual(fast.writes, slow.writes, name);
+    assert.ok(fast.skipped >= frames * 19656, `${name}: only ${fast.skipped} cycles skipped in 50 frames`);
+    if (!frames) assert.ok(fast.skipped < 19656, `${name}: ${fast.skipped} cycles skipped in 50 frames`);
+  }
+
+  // Loops inside a play call, too short for the CPU to have left the driver's idle long enough
+  // for the loop following to start on its own: the plain delay and Poranek_Piernika's shift, both
+  // counted down from 200, are skipped all the same. 'busy' reads the count in its body (TXA), so
+  // it is neither.
+  const runs = {};
+  for (const [name, wait] of [['delay', [0xA2, 0xC8, 0xCA, 0xD0, 0xFD]], ['busy', [0xA2, 0xC8, 0x8A, 0xCA, 0xD0, 0xFC]],
+    ['shift', [0xA9, 0xA5, 0x85, 0xFC, 0xA0, 0xC8, 0x4A, 0x66, 0xFC, 0x88, 0xD0, 0xFA]]]) {
+    const file = makePsid({ playCode: [...wait, ...bump, 0x60] });
+    const fast = idleTrace(file, []), slow = idleTrace(file, ['--no-fast-idle']);
+    assert.ok(fast.writes.length > 40, `${name}: ${fast.writes.length} writes`);
+    assert.deepEqual(fast.writes, slow.writes, name);
+    runs[name] = fast;
+  }
+  // Cycles ticked a frame, against the loops' own 1,000 (delay), 1,400 (busy) and 2,400 (shift).
+  const ticked = Object.fromEntries(Object.entries(runs).map(([name, r]) => [name, (50 * 19656 - r.skipped) / 50]));
+  assert.ok(ticked.busy > 1400, `busy: ${ticked.busy} cycles ticked a frame`);
+  assert.ok(ticked.delay < 300, `delay: ${ticked.delay} cycles ticked a frame`);
+  assert.ok(ticked.shift < 600, `shift: ${ticked.shift} cycles ticked a frame`);
+});
+
 // The --calls listing: F <frame> <startCycle> <calls> <writes>, C <at> <span> <count>, W <offset> <addr> <value>.
 function callWrites(out) {
   const got = [];

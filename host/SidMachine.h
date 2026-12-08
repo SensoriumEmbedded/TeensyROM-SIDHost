@@ -127,6 +127,11 @@ private:
    void record(uint16_t a, uint8_t v);
    uint32_t idleSpan(uint32_t limit) const;
    uint32_t loopSpan(uint16_t pc, uint16_t from, uint32_t limit);
+   uint32_t delaySpan(uint16_t pc, uint8_t count, uint32_t limit);
+   bool countedBranch(uint16_t pc) const;
+   bool codeByte(uint16_t a, uint8_t &op) const;
+   bool countedLoop(uint16_t top, uint16_t branch, uint8_t &count, uint8_t &branchOp) const;
+   uint32_t countOn(uint8_t count, uint8_t branchOp, uint32_t most);
    uint32_t eventSpan(uint32_t limit) const;
    bool linesQuiet() const;
    void loopVisit(bool quiet);
@@ -174,6 +179,11 @@ private:
       uint8_t a = 0, x = 0, y = 0, s = 0, p = 0;
       bool quiet = false;            // no interrupt about to be taken at the last visit
       bool dirty = true;             // the iteration changed memory or chip state
+      // countedLoop's answer for the branch at scanFrom, kept while the loop's iterations stay
+      // clean: the count op and the branch, or count 0 for a loop that is not a counted one.
+      bool scanned = false;
+      uint16_t scanFrom = 0;
+      uint8_t count = 0, branch = 0;
    };
    LoopTrack loop_{};
    uint16_t lastFetch_ = 0;

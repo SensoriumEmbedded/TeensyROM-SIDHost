@@ -499,6 +499,15 @@ SID_HOT void SidMachine::tick()
 // ends in the same state, so the next one does the same: whole iterations are skipped up to the
 // next event, or up to the cycle an I/O value the iteration read changes ($D011/$D012 at the end
 // of the line; a CIA timer, TOD, OSC3 or ENV3 at once, so a loop that reads them is ticked).
+//
+// A counted loop is skipped the same way, only its count moving: an iteration that changed nothing
+// but the register DEX, DEY, INX or INY steps right before the BNE, BPL or BMI back to the top, and
+// N/Z with it. Its body must run straight through and leave that register and N/Z alone (a scan of
+// its opcodes says so), so every iteration does the same whatever the count; the skip stops at the
+// iteration whose branch falls through. The plain delay, that count and branch alone, needs no
+// iteration seen first and is skipped wherever the CPU meets it, inside a play call too. A counted
+// loop with a body starts the loop following at its branch, however soon after the idle: a play
+// call that shifts or waits in one is often shorter than LoopAfter.
 // Following a loop costs time on every fetch and cycle, so it starts only once the CPU has stayed
 // away from the driver's idle for LoopAfter cycles: a play call shorter than that never pays for
 // it. Over HVSC, 5000 loses the fewest skips of the values tried (2000 picks up a play call's
@@ -506,6 +515,80 @@ SID_HOT void SidMachine::tick()
 
 static constexpr uint32_t IdleMargin = 8;
 static constexpr uint32_t LoopAfter = 5000;
+
+// What a counted loop's scan needs of each opcode: its length, whether it reads or writes X or Y
+// (indexing included), and whether it cannot be in a counted loop's body at all: a branch, jump,
+// call or return, BRK, PHP and PLP (the flags whole), CLI and SEI, and every undocumented opcode.
+enum : uint8_t { OpLen = 3, OpX = 4, OpY = 8, OpBad = 16 };
+
+static constexpr uint8_t opInfo(uint8_t op)
+{
+   const uint8_t a = op >> 5, b = (op >> 2) & 7;
+   switch (op & 3)
+   {
+      case 1:   // ORA AND EOR ADC STA LDA CMP SBC
+         if (op == 0x89) return OpBad;
+         switch (b)
+         {
+            case 0: case 5: return 2 | OpX;   // (zp,X), zp,X
+            case 1: case 2: return 2;
+            case 3: return 3;
+            case 4: return 2 | OpY;           // (zp),Y
+            case 6: return 3 | OpY;
+            default: return 3 | OpX;
+         }
+      case 2:   // ASL ROL LSR ROR STX LDX DEC INC, and the implied ops in their columns
+      {
+         const bool xOp = a == 4 || a == 5;   // STX, LDX: their indexed modes use Y
+         const uint8_t reg = xOp ? OpX : 0, index = xOp ? OpY : OpX;
+         switch (b)
+         {
+            case 0: return op == 0xA2 ? 2 | OpX : OpBad;        // LDX #
+            case 1: return 2 | reg;
+            case 2: return (a >= 4 && a <= 6) ? 1 | OpX : 1;     // TXA TAX DEX; ASL A ... NOP
+            case 3: return 3 | reg;
+            case 5: return 2 | reg | index;
+            case 6: return xOp ? 1 | OpX : OpBad;               // TXS TSX
+            case 7: return op == 0x9E ? OpBad : 3 | reg | index;
+            default: return OpBad;
+         }
+      }
+      case 0:
+      {
+         const uint8_t reg = a == 7 ? OpX : (a >= 4 ? OpY : 0);  // CPX; STY LDY CPY
+         switch (b)
+         {
+            case 0: return a >= 5 ? 2 | reg : OpBad;             // LDY CPY CPX #; BRK JSR RTI RTS
+            case 1: return (a == 1 || a >= 4) ? 2 | reg : OpBad; // BIT, STY LDY CPY CPX zp
+            case 2:                                              // PHP PLP PHA PLA DEY TAY INY INX
+               return a <= 1 ? OpBad : a <= 3 ? 1 : a == 7 ? 1 | OpX : 1 | OpY;
+            case 3: return (a == 1 || a >= 4) ? 3 | reg : OpBad; // BIT, STY LDY CPY CPX abs; JMP
+            case 5: return (a == 4 || a == 5) ? 2 | OpY | OpX : OpBad;  // STY LDY zp,X
+            case 6: return (a == 2 || a == 3) ? OpBad : a == 4 ? 1 | OpY : 1;  // CLC SEC CLI SEI TYA CLV CLD SED
+            case 7: return a == 5 ? 3 | OpY | OpX : OpBad;      // LDY abs,X
+            default: return OpBad;                               // branches
+         }
+      }
+      default: return OpBad;
+   }
+}
+
+static constexpr struct OpTable
+{
+   uint8_t info[256];
+   constexpr OpTable() : info()
+   {
+      for (unsigned op = 0; op < 256; op++) info[op] = opInfo((uint8_t)op);
+   }
+} Ops{};
+
+static constexpr bool isCount(uint8_t op) { return op == 0xCA || op == 0x88 || op == 0xE8 || op == 0xC8; }  // DEX DEY INX INY
+static constexpr bool isLoopBranch(uint8_t op) { return op == 0xD0 || op == 0x10 || op == 0x30; }          // BNE BPL BMI
+
+static bool branchTaken(uint8_t branchOp, uint8_t v)
+{
+   return branchOp == 0xD0 ? v != 0 : branchOp == 0x10 ? !(v & 0x80) : (v & 0x80);
+}
 
 // A timer that only counts or only sits: no load, underflow or start/stop in its pipeline.
 // running says which of the two it is.
@@ -594,6 +677,7 @@ uint32_t SidMachine::loopSpan(uint16_t pc, uint16_t from, uint32_t limit)
       {
          t.pc = pc;
          t.period = 0;
+         t.scanned = false;
          loopVisit(linesQuiet());
       }
       return 0;
@@ -602,19 +686,116 @@ uint32_t SidMachine::loopSpan(uint16_t pc, uint16_t from, uint32_t limit)
    const uint32_t period = cycle_ - t.at;
    const bool quiet = linesQuiet();
    uint32_t skip = 0;
+   if (t.dirty) t.scanned = false;
    if (!t.dirty && quiet && t.quiet && period == t.period && period <= 128 &&
-       cpu_.A == t.a && cpu_.X == t.x && cpu_.Y == t.y && cpu_.S == t.s && cpu_.P == t.p)
+       cpu_.A == t.a && cpu_.S == t.s && !((cpu_.P ^ t.p) & ~(M6502_NF | M6502_ZF)))
    {
-      uint32_t span = eventSpan(limit);
-      const int32_t io = (int32_t)(t.ioUntil - cycle_);
-      if (io <= 0) span = 0;
-      else if ((uint32_t)io < span) span = (uint32_t)io;
-      skip = span / period * period;
-      if (skip) skipCycles(skip);
+      const bool steady = cpu_.X == t.x && cpu_.Y == t.y && cpu_.P == t.p;
+      if (!steady && (!t.scanned || t.scanFrom != from))
+      {
+         if (!countedLoop(t.pc, from, t.count, t.branch)) t.count = 0;
+         t.scanned = true;
+         t.scanFrom = from;
+      }
+      // The count stepped once, by the count op, and the other index register not at all.
+      const bool counted = !steady && t.count &&
+         ((t.count == 0xCA || t.count == 0xE8)
+            ? cpu_.Y == t.y && (uint8_t)(cpu_.X - t.x) == (t.count == 0xE8 ? 1 : 0xFF)
+            : cpu_.X == t.x && (uint8_t)(cpu_.Y - t.y) == (t.count == 0xC8 ? 1 : 0xFF));
+      if (steady || counted)
+      {
+         uint32_t span = eventSpan(limit);
+         const int32_t io = (int32_t)(t.ioUntil - cycle_);
+         if (io <= 0) span = 0;
+         else if ((uint32_t)io < span) span = (uint32_t)io;
+         const uint32_t k = steady ? span / period : countOn(t.count, t.branch, span / period);
+         skip = k * period;
+         if (skip) skipCycles(skip);
+      }
    }
    t.period = period;
    loopVisit(quiet);
    return skip;
+}
+
+// The byte the CPU fetches at a, for reading code without touching the bus; false where a fetch
+// would reach the CPU port or I/O.
+bool SidMachine::codeByte(uint16_t a, uint8_t &op) const
+{
+   const uint8_t bank = cpuPort_ & 7;
+   if (a < 2) return false;
+   if (a >= 0xE000) op = (bank & 2) ? mem_.kernal[a - 0xE000] : mem_.ram[a];
+   else if (a >= 0xD000)
+   {
+      if ((bank & 3) != 0) return false;
+      op = mem_.ram[a];
+   }
+   else op = (a >= 0xA000 && a < 0xC000 && (bank & 3) == 3) ? mem_.basic[a - 0xA000] : mem_.ram[a];
+   return true;
+}
+
+// Whether the loop from top to the branch at 'branch' is a counted one (see above), and if so its
+// count op and branch.
+FLASHMEM bool SidMachine::countedLoop(uint16_t top, uint16_t branch, uint8_t &count, uint8_t &branchOp) const
+{
+   const uint16_t body = (uint16_t)(branch - 1 - top);   // bytes before the count op
+   uint8_t offset;
+   if (body > 48 || !codeByte(branch, branchOp) || !isLoopBranch(branchOp) || !codeByte((uint16_t)(branch + 1), offset) ||
+       (uint16_t)(branch + 2 + (int8_t)offset) != top || !codeByte((uint16_t)(branch - 1), count) || !isCount(count))
+      return false;
+   const uint8_t reg = (count == 0xCA || count == 0xE8) ? OpX : OpY;
+   for (uint16_t at = 0; at != body;)
+   {
+      uint8_t op, last;
+      if (!codeByte((uint16_t)(top + at), op)) return false;
+      const uint8_t info = Ops.info[op];
+      if ((info & (OpBad | reg)) || !codeByte((uint16_t)(top + at + (info & OpLen) - 1), last)) return false;
+      at = (uint16_t)(at + (info & OpLen));
+      if (at > body) return false;
+   }
+   return true;
+}
+
+// Steps the count of a counted loop, at its top, through up to 'most' iterations whose branch is
+// taken; returns how many. N/Z follow the count, as the count op left them.
+uint32_t SidMachine::countOn(uint8_t count, uint8_t branchOp, uint32_t most)
+{
+   const bool x = count == 0xCA || count == 0xE8;
+   const uint8_t step = (count == 0xE8 || count == 0xC8) ? 1 : 0xFF;
+   uint8_t v = x ? cpu_.X : cpu_.Y;
+   uint32_t k = 0;
+   for (; k < most && branchTaken(branchOp, (uint8_t)(v + step)); k++) v = (uint8_t)(v + step);
+   if (k)
+   {
+      if (x) cpu_.X = v;
+      else cpu_.Y = v;
+      cpu_.P = (uint8_t)((cpu_.P & ~(M6502_NF | M6502_ZF)) | (v & M6502_NF) | (v ? 0 : M6502_ZF));
+   }
+   return k;
+}
+
+// At the fetch of a count op: if its next instruction is a BNE, BPL or BMI back to it, the cycles
+// of the iterations that can be skipped (and skips them).
+uint32_t SidMachine::delaySpan(uint16_t pc, uint8_t count, uint32_t limit)
+{
+   uint8_t branchOp, offset;
+   if (!codeByte((uint16_t)(pc + 1), branchOp) || !isLoopBranch(branchOp) ||
+       !codeByte((uint16_t)(pc + 2), offset) || offset != 0xFD || !linesQuiet())
+      return 0;
+   // Two cycles for the count op, three for the branch taken, a fourth when its target is on
+   // another page than the instruction after it.
+   const uint32_t period = ((uint16_t)(pc + 3) >> 8) != (pc >> 8) ? 6 : 5;
+   const uint32_t skip = countOn(count, branchOp, eventSpan(limit) / period) * period;
+   if (skip) skipCycles(skip);
+   return skip;
+}
+
+// At the fetch of a BNE, BPL or BMI: whether it closes a counted loop with a body.
+FLASHMEM bool SidMachine::countedBranch(uint16_t pc) const
+{
+   uint8_t offset, count, branchOp;
+   if (!codeByte((uint16_t)(pc + 1), offset) || offset >= 0xFD || offset < 0x80) return false;   // back, past the count op
+   return countedLoop((uint16_t)(pc + 2 + (int8_t)offset), pc, count, branchOp);
 }
 
 void SidMachine::skipCycles(uint32_t cycles)
@@ -647,8 +828,20 @@ SID_HOT void SidMachine::runFrame()
             skip = idleSpan(n);
             if (skip) skipCycles(skip);
          }
-         else if (looping_) skip = loopSpan(pc, lastFetch_, n);
-         else if (cycle_ - lastIdle_ > LoopAfter) { looping_ = true; loop_ = LoopTrack{}; }
+         else
+         {
+            // The opcode is on the bus; codeByte says whether it came from code that can be read
+            // again without touching I/O.
+            const uint8_t op = M6502_GET_DATA(pins_);
+            uint8_t again;
+            if (isCount(op) && codeByte(pc, again) && (skip = delaySpan(pc, op, n)) != 0) loop_.dirty = true;
+            else if (looping_) skip = loopSpan(pc, lastFetch_, n);
+            else if (cycle_ - lastIdle_ > LoopAfter || (isLoopBranch(op) && codeByte(pc, again) && countedBranch(pc)))
+            {
+               looping_ = true;
+               loop_ = LoopTrack{};
+            }
+         }
          lastFetch_ = pc;
       }
       if (skip) n -= skip;
