@@ -45,6 +45,11 @@ node tools/corpus-check.mjs --hvsc <C64Music> --sample 2000 --seconds 10
 node tools/corpus-check.mjs --hvsc <C64Music> --siddump <siddump exe> --filter PSID --out report.json
 ```
 
+With `SIDHOST_ROMS` set to a directory holding a C64 KERNAL and BASIC (`kernal`
+and `basic`, or VICE's `kernal-901227-03.bin` and `basic-901226-01.bin`, as in
+VICE's `data/C64`), RSIDs run on them as they do on the host (the harness's
+`--roms`); without it, on the pseudo-KERNAL. No Commodore ROM is in this repo.
+
 Without `--siddump` it is a smoke pass: `unsupported` (header rejected, or a
 C64 BASIC tune), `no-play` (the driver never reached play), `slow` (play spends
 frames in delay loops, so fewer rows arrived than asked), `silent` (every row

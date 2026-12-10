@@ -21,7 +21,9 @@ fresh attack. The views keep showing what the tune plays, with the muted voice
 drawn in grey and an x for its digit on the help row. At launch the host tests
 the machine's SID, 6581 or 8580, as tunes do, and its model answers combined
 waveforms as that chip does (an 8580's as the AND of their parts, an
-approximation); the spectrum's filter is an approximation too. RSID and BASIC
+approximation); the spectrum's filter is an approximation too. An RSID runs on
+the machine's own KERNAL and BASIC, read once a launch (a KERNAL the check does
+not recognize leaves it on a small stand-in, with a line on the screen). BASIC
 tunes are open.
 
 ## Layout

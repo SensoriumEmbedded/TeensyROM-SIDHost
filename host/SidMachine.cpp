@@ -26,6 +26,18 @@
 
 // ------------------------------------------------------------------ setup
 
+// BASIC's cold start, where $A000 points. It begins with two calls, BASIC's vectors and its RAM:
+// $E453 and $E3BF on the stock ROM. JiffyDOS calls a routine of its own in place of $E453, so
+// boot() takes both calls from the ROM.
+static constexpr uint16_t BasicColdStart = 0xE394;
+
+FLASHMEM bool SidMachine::romsUsable(const uint8_t *kernal, const uint8_t *basic)
+{
+   for (uint16_t at : {0xFF81, 0xFF84, 0xFF8A}) if (kernal[at - 0xE000] != 0x4C) return false;
+   const uint8_t *cold = kernal + (BasicColdStart - 0xE000);
+   return basic[0] == (uint8_t)BasicColdStart && basic[1] == (uint8_t)(BasicColdStart >> 8) && cold[0] == 0x20 && cold[3] == 0x20;
+}
+
 FLASHMEM void SidMachine::init(const SidMachineMem &mem, bool ntsc)
 {
    mem_ = mem;
@@ -125,6 +137,15 @@ FLASHMEM void SidMachine::buildRoms()
 //
 // $01 is left where init put it: a tune that banks the KERNAL out to use $FFFE
 // expects that to stick, and the RAM copies of the vectors cover that case.
+//
+// On the real ROMs the machine has booted before the driver is written (boot()), so an RSID's
+// driver only calls init the way a SYS from BASIC would, $01 = $37, and the vectors are the
+// KERNAL's:
+//
+//   entry:   SEI CLD LDX #$FF TXS LDA #$2F STA $00 LDA #$37 STA $01
+//            LDA #song LDX #0 LDY #0 JSR init CLI
+//   idle:    JMP idle
+//   nmi:     RTI
 FLASHMEM void SidMachine::installDriver(uint8_t song0)
 {
    const uint16_t base = (uint16_t)(driverPage_ << 8);
@@ -134,6 +155,23 @@ FLASHMEM void SidMachine::installDriver(uint8_t song0)
    auto emit = [&](std::initializer_list<uint8_t> bytes) { for (uint8_t b : bytes) d[n++] = b; };
    auto lo = [](uint16_t a) { return (uint8_t)a; };
    auto hi = [](uint16_t a) { return (uint8_t)(a >> 8); };
+   auto vec = [&](uint16_t at, uint16_t to) { mem_.ram[at] = (uint8_t)to; mem_.ram[at + 1] = (uint8_t)(to >> 8); };
+   if (realRoms_)
+   {
+      emit({0x78, 0xD8, 0xA2, 0xFF, 0x9A, 0xA9, 0x2F, 0x85, 0x00, 0xA9, 0x37, 0x85, 0x01});
+      emit({0xA9, song0, 0xA2, 0x00, 0xA0, 0x00, 0x20, lo(tune_.initAddr), hi(tune_.initAddr), 0x58});
+      idleAddr_ = (uint16_t)(base + n);
+      emit({0x4C, lo(idleAddr_), hi(idleAddr_)});
+      const uint16_t nmi = (uint16_t)(base + n);
+      emit({0x40});
+      afterPlayAddr_ = 0;
+      // RAM copies of the hardware vectors, for a tune that banks the KERNAL out before it sets
+      // its own.
+      vec(0xFFFA, nmi);
+      vec(0xFFFC, base);
+      vec(0xFFFE, nmi);
+      return;
+   }
    emit({0x78, 0xD8, 0xA2, 0xFF, 0x9A, 0xA9, 0x2F, 0x85, 0x00, 0xA9, bankFor(tune_.initAddr), 0x85, 0x01});
    emit({0xA9, song0, 0xA2, 0x00, 0xA0, 0x00, 0x20, lo(tune_.initAddr), hi(tune_.initAddr), 0x58});
    const uint8_t idle = n;
@@ -154,7 +192,6 @@ FLASHMEM void SidMachine::installDriver(uint8_t song0)
    emit({0xA9, 0x00, 0x8D, lo(inPlayAddr_), hi(inPlayAddr_), 0xA9, bankFor(playAddr_), 0x85, 0x01, 0x8D, lo(DRIVER_MARKER), hi(DRIVER_MARKER)});
    emit({0x68, 0x85, 0x01, 0x68, 0xA8, 0x68, 0xAA, 0x68, 0x40});
 
-   auto vec = [&](uint16_t at, uint16_t to) { mem_.ram[at] = (uint8_t)to; mem_.ram[at + 1] = (uint8_t)(to >> 8); };
    // KERNAL-in vectors in page 3, and RAM copies of the hardware vectors for a tune
    // that banks the KERNAL out. A tune with play = 0 installs its own IRQ handler,
    // so those stay at the KERNAL defaults.
@@ -182,9 +219,13 @@ FLASHMEM void SidMachine::begin(uint8_t song0)
 {
    memset(mem_.ram, 0, 0x10000);
    memset(mem_.color, 0, 0x400);
-   memcpy(mem_.ram + tune_.loadAddr, tune_.data, tune_.dataLen);
-   installDriver(song0);
-   buildRoms();
+   realRoms_ = mem_.realRoms && tune_.rsid && !bootFailed_;
+   if (!realRoms_)
+   {
+      memcpy(mem_.ram + tune_.loadAddr, tune_.data, tune_.dataLen);
+      installDriver(song0);
+      buildRoms();
+   }
 
    memset(vic_, 0, sizeof vic_);
    memset(sid_, 0, sizeof sid_);
@@ -216,12 +257,76 @@ FLASHMEM void SidMachine::begin(uint8_t song0)
    desc.m6510_io_floating = 0xC8;
    pins_ = m6502_init(&cpu_, &desc);
    cpuPort_ = 0x37;
+   if (realRoms_ && !boot(song0))
+   {
+      bootFailed_ = true;
+      begin(song0);
+   }
+}
+
+// A real C64 boots before a tune is loaded into it, so the KERNAL's screen clear cannot reach a
+// driver or tune in $0400-$07FF. boot() does the same: from the reset, a bootstrap in the stack
+// page makes the calls the stub's start-up made on the real machine (IOINIT, RESTOR, CINT) and
+// the first two of BASIC's cold start, and waits in a JMP to itself while the tune and the driver
+// are written. enter() points that JMP at the driver. It waits with interrupts on, as BASIC's READY
+// loop does before a SYS: the KERNAL's interrupt acknowledges CIA 1's timer every jiffy, so no
+// interrupt is pending when init runs, and a tune that enables interrupts before it has set its
+// own vector is not interrupted at once. RAMTAS is not called: it takes about a million cycles,
+// and on the real machine it ran with the stub's cartridge in, so it found the top of memory at
+// $8000. RAM starts cleared, and its pointers are set here as it sets them on a C64 with
+// nothing plugged in. The boot's cycles are not counted. False if the wait was not reached.
+FLASHMEM bool SidMachine::boot(uint8_t song0)
+{
+   static const uint8_t code[] = {0x78, 0xD8, 0xA2, 0xFF, 0x9A,                     // SEI CLD LDX #$FF TXS
+                                  0x20, 0x84, 0xFF, 0x20, 0x8A, 0xFF, 0x20, 0x81, 0xFF, // IOINIT RESTOR CINT
+                                  0, 0, 0, 0, 0, 0,                                 // BASIC's vectors and RAM, from the ROM
+                                  0x58, 0x4C, 0x00, 0x00};                          // CLI JMP *
+   static constexpr uint16_t Bootstrap = 0x0100, Calls = Bootstrap + 14, Loop = Bootstrap + sizeof code - 3;
+   memcpy(mem_.ram + Bootstrap, code, sizeof code);
+   memcpy(mem_.ram + Calls, mem_.kernal + (BasicColdStart - 0xE000), 6);
+   mem_.ram[Loop + 1] = (uint8_t)Loop;
+   mem_.ram[Loop + 2] = (uint8_t)(Loop >> 8);
+   mem_.ram[0x0282] = 0x08;   // RAMTAS's bottom and top of memory, screen page and tape buffer
+   mem_.ram[0x0284] = 0xA0;
+   mem_.ram[0x0288] = 0x04;
+   mem_.ram[0xB2] = 0x3C;
+   mem_.ram[0xB3] = 0x03;
+   mem_.kernal[0x1FFC] = (uint8_t)Bootstrap;
+   mem_.kernal[0x1FFD] = (uint8_t)(Bootstrap >> 8);
+   // CINT waits up to a frame for raster line 0; its screen clear is about 37,000 cycles.
+   bool waiting = false;
+   for (uint32_t n = 8 * cyclesPerFrame(); n && !waiting; n--)
+   {
+      tick();
+      waiting = (pins_ & M6502_SYNC) && M6502_GET_ADDR(pins_) == Loop;
+   }
+   if (!waiting) return false;
+   bootLoop_ = Loop;
+   memcpy(mem_.ram + tune_.loadAddr, tune_.data, tune_.dataLen);
+   installDriver(song0);
+   cycle_ = 0;
+   mirrorWrites_ = portReads_ = 0;
+   loop_ = LoopTrack{};
+   lastFetch_ = 0;
+   lastIdle_ = 0;
+   clearWrites();
+   clearReads();
+   return true;
+}
+
+FLASHMEM void SidMachine::enter(uint16_t at)
+{
+   mem_.ram[bootLoop_ + 1] = (uint8_t)at;
+   mem_.ram[bootLoop_ + 2] = (uint8_t)(at >> 8);
 }
 
 FLASHMEM void SidMachine::start(uint8_t song0)
 {
    if (!loaded_) return;
    begin(song0);
+   // The KERNAL has set the RSID environment up already: CIA 1's timer by IOINIT and CINT, the
+   // raster compare by CINT's VIC table.
+   if (realRoms_) { enter((uint16_t)(driverPage_ << 8)); return; }
 
    // The format description's default environment: CIA 1 timer A at 60 Hz and
    // running, its interrupt on for a CIA-speed song and for every RSID; the
@@ -279,8 +384,13 @@ FLASHMEM uint16_t SidMachine::startNative(uint8_t song0, bool blank)
    emit({0xA9, d011, 0x8D, 0x11, 0xD0, 0xA9, (uint8_t)(tune_.rsid ? 0x37 : 0x00), 0x8D, 0x12, 0xD0});
    emit({0xA9, (uint8_t)(cia ? 0x00 : 0x01), 0x8D, 0x1A, 0xD0, 0xA9, 0xFF, 0x8D, 0x19, 0xD0});
    emit({0x4C, (uint8_t)base, (uint8_t)(base >> 8)});
-   mem_.kernal[0x1FFC] = (uint8_t)at;   // the emulated reset enters the prologue, as the host's jump does on the real one
-   mem_.kernal[0x1FFD] = (uint8_t)(at >> 8);
+   // The emulated machine enters the prologue as the host's jump enters it on the real one.
+   if (realRoms_) enter(at);
+   else
+   {
+      mem_.kernal[0x1FFC] = (uint8_t)at;
+      mem_.kernal[0x1FFD] = (uint8_t)(at >> 8);
+   }
    return at;
 }
 

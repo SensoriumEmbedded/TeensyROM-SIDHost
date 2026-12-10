@@ -9,7 +9,8 @@
 // Phase 1 is the PSID environment from HVSC's SID_file_format.txt: a small
 // driver in a free page of C64 RAM calls init and then play from the raster or
 // CIA interrupt, and an 8 KB pseudo-KERNAL supplies only the vectors and the
-// interrupt entry/exit the driver and the tunes expect. No ROM image ships.
+// interrupt entry/exit the driver and the tunes expect. No ROM image ships: an
+// RSID runs on the machine's own KERNAL and BASIC when the caller has them.
 //
 // Plain C++17, no Arduino dependencies; the native harness in tests/
 // compiles the same files. The caller owns every memory block (on the Teensy they
@@ -37,6 +38,9 @@ struct SidMachineMem
    uint8_t *kernal;  // 8 KB, $E000-$FFFF
    uint8_t *basic;   // 8 KB, $A000-$BFFF
    uint8_t *color;   // 1 KB, $D800-$DBFF
+   // kernal and basic hold a real C64's ROMs (romsUsable says they will do). An RSID runs on
+   // them, its reset vector patched; a PSID's start overwrites them with the pseudo-KERNAL.
+   bool realRoms = false;
 };
 
 class SidMachine
@@ -48,6 +52,10 @@ public:
    static constexpr uint16_t DRIVER_MARKER = 0xDFFF;                    // the driver stores here when play returns; a tune's own write there is a SID 2/3 write
 
    void init(const SidMachineMem &mem, bool ntsc);
+   // The entry points the boot calls are there: the KERNAL's jump table, and BASIC's cold start
+   // with the two calls it makes first. Checked against the stock 901227-03 and 901226-01, and
+   // JiffyDOS.
+   static bool romsUsable(const uint8_t *kernal, const uint8_t *basic);
    bool load(const SidHeader &h);     // remembers the tune and picks the driver page; false if no page is free
    void start(uint8_t song0);         // cold start: clears RAM, loads the tune, runs the driver for song0 (0-based)
    // The same cold start as a real C64 gets it when the host hands it this RAM image
@@ -62,6 +70,10 @@ public:
    uint32_t cyclesPerFrame() const { return cyclesPerLine_ * linesPerFrame_; }
    bool ntsc() const { return ntsc_; }
    uint16_t driverPage() const { return driverPage_; }
+   // The last start ran on the caller's ROMs. False after a boot that did not reach its wait
+   // within 8 frames: that start and every later one run on the pseudo-KERNAL, which was built
+   // over the caller's ROMs.
+   bool realRoms() const { return realRoms_; }
 
    // Register-write capture. The buffer is the caller's; when it fills, later
    // writes are dropped and writeOverflow() says so.
@@ -122,6 +134,8 @@ private:
    void buildRoms();
    void installDriver(uint8_t song0);
    void begin(uint8_t song0);
+   bool boot(uint8_t song0);
+   void enter(uint16_t at);
    bool ciaSpeed(uint8_t song0) const;
    static uint8_t bankFor(uint16_t addr);
    void record(uint16_t a, uint8_t v);
@@ -143,6 +157,9 @@ private:
    uint32_t cyclesPerLine_ = PAL_CYCLES_PER_LINE, linesPerFrame_ = PAL_LINES;
    SidHeader tune_{};
    bool loaded_ = false;
+   bool realRoms_ = false;       // this start runs on the caller's ROMs: an RSID with mem.realRoms
+   bool bootFailed_ = false;     // a boot on them timed out, and the pseudo-KERNAL is built over them
+   uint16_t bootLoop_ = 0;       // the JMP the boot waits in, which enter() points at the driver
    uint16_t driverPage_ = 0, playAddr_ = 0, sid2_ = 0, sid3_ = 0;
    uint16_t inPlayAddr_ = 0, afterPlayAddr_ = 0;  // the driver's flag byte and post-play continuation, which the pseudo-KERNAL exit uses
    uint16_t idleAddr_ = 0;                        // the driver's JMP idle, which runFrame fast-forwards

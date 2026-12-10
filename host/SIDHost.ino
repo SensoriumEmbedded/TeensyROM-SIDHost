@@ -159,6 +159,8 @@ static uint8_t CharsetSent, CharsetWanted;
 static uint32_t ResetReleasedmS, LastPollmS, LastStatsmS, LastShowmS;
 static bool StubReady;
 static char CaptureNote[41];      // what the last capture did, shown once the stub is back
+static bool RomsRead, RomsReal;   // an RSID's KERNAL and BASIC: read from the machine, and fit to run on
+static const char *RomsNote;      // why an RSID runs on the pseudo-KERNAL, for the screen
 static uint8_t DmaFails;
 static uint8_t LastKeys[SidKeys::Columns];   // the last scan
 static uint8_t KeyCount;
@@ -207,6 +209,7 @@ FLASHMEM void ReturnToMenu(uint32_t detail)
 // ------------------------------------------------------------ C64 by DMA
 
 static FLASHMEM void ServicePlayback();
+static FLASHMEM SidMachineMem EmuMem();
 
 // One transfer, then the bus back to the 6510: PerformDMA leaves /DMA asserted, and the C64
 // stopped, until CloseDMA. While a tune plays, the transfer goes between its calls: a call due
@@ -354,7 +357,7 @@ static FLASHMEM bool TimeFrames(const SidMachineMem &mem, uint32_t &avg, uint32_
 // served while the interrupt is off.
 static FLASHMEM void BenchEmulator(char *line, size_t cap, char *line2, size_t cap2)
 {
-   const SidMachineMem mem{(uint8_t *)EmuRamAddr, (uint8_t *)EmuKernAddr, (uint8_t *)EmuBasicAddr, (uint8_t *)EmuColorAddr};
+   const SidMachineMem mem = EmuMem();
    uint32_t avg, worst, init;
    if (!TimeFrames(mem, avg, worst, init)) { snprintf(line, cap, "No free page for the driver"); line2[0] = 0; return; }
    snprintf(line, cap, "Emu uS/frame avg %lu max %lu init %lu", (unsigned long)avg, (unsigned long)worst, (unsigned long)init);
@@ -369,7 +372,24 @@ static FLASHMEM void BenchEmulator(char *line, size_t cap, char *line2, size_t c
 
 static FLASHMEM SidMachineMem EmuMem()
 {
-   return SidMachineMem{(uint8_t *)EmuRamAddr, (uint8_t *)EmuKernAddr, (uint8_t *)EmuBasicAddr, (uint8_t *)EmuColorAddr};
+   SidMachineMem mem{(uint8_t *)EmuRamAddr, (uint8_t *)EmuKernAddr, (uint8_t *)EmuBasicAddr, (uint8_t *)EmuColorAddr};
+   mem.realRoms = RomsReal;
+   return mem;
+}
+
+// An RSID runs on the machine's own KERNAL and BASIC, read once a launch while the stub holds $01
+// at $37. One tune a launch, so they go where a PSID's pseudo-KERNAL is built. A KERNAL the driver
+// cannot call into leaves the tune on the pseudo-KERNAL.
+static FLASHMEM void ReadRoms()
+{
+   RomsRead = true;
+   bool read = false;
+   for (uint8_t tries = 2; tries && !read; tries--)
+      read = C64Dma(DMA_READ, 0xA000, (uint8_t *)EmuBasicAddr, 0x2000, DMA_ADDR_INCREMENT) &&
+             C64Dma(DMA_READ, 0xE000, (uint8_t *)EmuKernAddr, 0x2000, DMA_ADDR_INCREMENT);
+   RomsReal = read && SidMachine::romsUsable((const uint8_t *)EmuKernAddr, (const uint8_t *)EmuBasicAddr);
+   if (!read) RomsNote = "ROMs not read: pseudo-KERNAL";
+   else if (!RomsReal) RomsNote = "KERNAL not recognized: pseudo-KERNAL";
 }
 
 static FLASHMEM SidFrame EmptySlot(uint8_t n)
@@ -669,7 +689,14 @@ static FLASHMEM void Capture(bool screenOn)
 
    SetExROMDeassert;   // a tune at $8000-$9FFF reads its own bytes; the stub runs from RAM
    // The ROM's characters first: a tune may load over the RAM copy at $2000 the scope shows.
-   const bool sent = C64Dma(DMA_WRITE, 0xD018, &charset, 1, DMA_ADDR_FIXED) && ResetRealSid() &&
+   // On the real ROMs the emulated machine booted, and the stub's start-up left the real one
+   // differently (no BASIC set-up, the top of memory below the cartridge): pages 0 and 2 and the
+   // vectors in page 3 go over as the emulated boot left them. The stub's loop is above them.
+   const bool booted = !Machine.realRoms() ||
+                       (C64Dma(DMA_WRITE, 0x0002, ram + 0x0002, 0xFE, DMA_ADDR_INCREMENT) &&
+                        C64Dma(DMA_WRITE, 0x0200, ram + 0x0200, 0x100, DMA_ADDR_INCREMENT) &&
+                        C64Dma(DMA_WRITE, 0x0300, ram + 0x0300, StubReadyAddr - 0x0300, DMA_ADDR_INCREMENT));
+   const bool sent = C64Dma(DMA_WRITE, 0xD018, &charset, 1, DMA_ADDR_FIXED) && ResetRealSid() && booted &&
                      C64Dma(DMA_WRITE, page, ram + page, 256, DMA_ADDR_INCREMENT) &&
                      C64Dma(DMA_WRITE, Tune.loadAddr, ram + Tune.loadAddr, Tune.loadEnd - Tune.loadAddr + 1u, DMA_ADDR_INCREMENT) &&
                      C64Dma(DMA_WRITE, 0xFFFA, ram + 0xFFFA, 6, DMA_ADDR_INCREMENT) &&
@@ -977,13 +1004,20 @@ FLASHMEM void loop()
       VisScope::Plot.invalidate();   // the stub copied the ROM's characters over the cells
       CharsetSent = 0;
       if (!SidChipFound) DetectSidChip();   // the stub runs nothing that touches the SID
+      if (TuneLoaded && Tune.rsid && !RomsRead) ReadRoms();   // before DrawScreen's bench starts the tune
       DrawScreen();
       if (CaptureNote[0]) Canvas.line(21, CaptureNote, 13);
       if (TuneLoaded)
       {
          if (StartPlayback(CurrentSong)) ShowSong();   // the start song, or the one a capture played
          else Canvas.line(21, "No free page for the driver", 10);
+         if (RomsReal && Tune.rsid && !Machine.realRoms())
+         {
+            RomsReal = false;   // the boot timed out, and the pseudo-KERNAL is built over the ROMs now
+            RomsNote = "KERNAL did not boot: pseudo-KERNAL";
+         }
       }
+      if (!CaptureNote[0] && RomsNote) Canvas.line(21, RomsNote, 10);
       return;
    }
 

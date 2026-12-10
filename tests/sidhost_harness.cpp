@@ -40,7 +40,22 @@ static void usage()
       "  --native      start as a real C64 does in SIDHost's capture mode: chips from reset, the prologue sets them\n"
       "  --blank       with --native or --write-cap: the prologue turns the screen off, as a capture does\n"
       "  --write-cap <file>  write the writes of -n frames, play markers included, as a capture file\n"
-      "  --compare <file>    compare a capture file with this emulation, play call by play call\n");
+      "  --compare <file>    compare a capture file with this emulation, play call by play call\n"
+      "  --roms <dir>  an RSID runs on these ROMs: <dir>/kernal and <dir>/basic, or VICE's file names there\n");
+}
+
+// The first of the names that opens, read whole into an 8 KB ROM.
+static bool readRom(const std::string &dir, std::initializer_list<const char *> names, std::vector<uint8_t> &rom)
+{
+   for (const char *name : names)
+   {
+      FILE *f = fopen((dir + "/" + name).c_str(), "rb");
+      if (!f) continue;
+      const bool ok = fread(rom.data(), 1, rom.size(), f) == rom.size();
+      fclose(f);
+      return ok;
+   }
+   return false;
 }
 
 // ------------------------------------------------------------------ captures
@@ -216,7 +231,7 @@ int main(int argc, char **argv)
    bool trace = false, rowsPerFrame = false, rowsSet = false, flatIo = false, fixedReads = false, ioReads = false, zeroRegs = false, fastIdle = true;
    bool chip8580 = false;
    bool calls = false, callList = false, native = false, blank = false;
-   const char *writeCapPath = nullptr, *comparePath = nullptr;
+   const char *writeCapPath = nullptr, *comparePath = nullptr, *romDir = nullptr;
    long maxGap = -1, maxSpanArg = -1;
    int slotCalls = 1024, slotWrites = 1 << 15;
    for (int i = 1; i < argc; i++)
@@ -247,6 +262,7 @@ int main(int argc, char **argv)
       else if (a == "--blank") blank = true;
       else if (a == "--write-cap") writeCapPath = next();
       else if (a == "--compare") comparePath = next();
+      else if (a == "--roms") romDir = next();
       else if (a[0] == '-') { usage(); return 2; }
       else path = argv[i];
    }
@@ -283,8 +299,19 @@ int main(int argc, char **argv)
    std::vector<uint8_t> ram(0x10000), kernal(0x2000), basic(0x2000), color(0x400);
    std::vector<SidWrite> writes(1 << 16);
    std::vector<SidRead> reads(ioReads ? 1 << 16 : 0);
+   SidMachineMem mem{ram.data(), kernal.data(), basic.data(), color.data()};
+   if (romDir)
+   {
+      if (!readRom(romDir, {"kernal", "kernal-901227-03.bin"}, kernal) || !readRom(romDir, {"basic", "basic-901226-01.bin"}, basic))
+      {
+         fprintf(stderr, "cannot read the ROMs in %s\n", romDir);
+         return 1;
+      }
+      if (!SidMachine::romsUsable(kernal.data(), basic.data())) { fprintf(stderr, "the ROMs in %s are not a C64's KERNAL and BASIC\n", romDir); return 1; }
+      mem.realRoms = true;
+   }
    SidMachine m;
-   m.init(SidMachineMem{ram.data(), kernal.data(), basic.data(), color.data()}, ntsc);
+   m.init(mem, ntsc);
    if (!m.load(h)) { printf("# unsupported: no free page for the driver\n"); return 3; }
    m.setWriteBuffer(writes.data(), (uint32_t)writes.size());
    m.flatIo = flatIo;
@@ -337,6 +364,7 @@ int main(int argc, char **argv)
           ntsc ? "NTSC" : "PAL", clock ? " (forced)" : "", sidSpeedIsCia(h, (uint16_t)song) ? "CIA" : "VBI",
           m.driverPage() << 8, rowsPerFrame ? "frames" : "calls");
    printf("# name \"%s\" author \"%s\" released \"%s\"\n", h.name, h.author, h.released);
+   if (romDir && h.rsid && !m.realRoms()) printf("# the ROMs' boot timed out: the tune runs on the pseudo-KERNAL\n");
 
    if (calls)
    {

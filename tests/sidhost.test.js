@@ -527,6 +527,83 @@ function traceOf(file, args) {
   return { status: ran.status, stderr: ran.stderr, writes: ran.stdout.split(/\r?\n/).filter((l) => l && !l.startsWith('#')).map((l) => l.split(' ').map((h, i) => parseInt(h, i ? 16 : 10))) };
 }
 
+// A stand-in for the C64's KERNAL and BASIC, so no Commodore ROM is in the repo: the jump table
+// entries and the BASIC cold start the host checks, and routines that leave a mark of their own.
+// IOINIT starts CIA 1's timer A at $4025 with its interrupt, RESTOR points $0314 at $EA31, CINT
+// clears $0400-$04FF and sets the text color to $0E, BASIC's $E3BF sets $2B to 1. Everything else
+// is RTS. With jiffyColdStart, BASIC's cold start first calls a routine at $E4B7 that calls $E453
+// and sets $B0 to $72, as JiffyDOS's does.
+function makeRoms({ name = 'roms', breakJumpTable = false, hangInCint = false, jiffyColdStart = false } = {}) {
+  const romDir = path.join(dir, name);
+  fs.mkdirSync(romDir, { recursive: true });
+  const kernal = Buffer.alloc(0x2000, 0x60), basic = Buffer.alloc(0x2000, 0x60);
+  const put = (addr, bytes) => Buffer.from(bytes).copy(kernal, addr - 0xE000);
+  put(0xE394, [0x20, 0x53, 0xE4, 0x20, 0xBF, 0xE3]);
+  put(0xE3BF, [0xA9, 0x01, 0x85, 0x2B, 0x60]);
+  put(0xEA31, [0xAD, 0x0D, 0xDC, 0x68, 0xA8, 0x68, 0xAA, 0x68, 0x40]);   // LDA $DC0D, pull A/X/Y, RTI
+  put(0xFD15, [0xA9, 0x31, 0x8D, 0x14, 0x03, 0xA9, 0xEA, 0x8D, 0x15, 0x03, 0x60]);
+  put(0xFDA3, [0xA9, 0x37, 0x85, 0x01, 0xA9, 0x2F, 0x85, 0x00, 0xA9, 0x7F, 0x8D, 0x0D, 0xDC,
+    0xA9, 0x25, 0x8D, 0x04, 0xDC, 0xA9, 0x40, 0x8D, 0x05, 0xDC, 0xA9, 0x81, 0x8D, 0x0D, 0xDC, 0xA9, 0x11, 0x8D, 0x0E, 0xDC, 0x60]);
+  put(0xFE47, [0x40]);
+  put(0xFF48, [0x48, 0x8A, 0x48, 0x98, 0x48, 0x6C, 0x14, 0x03]);           // push A/X/Y, JMP ($0314)
+  put(0xFF5B, [0xA2, 0x00, 0xA9, 0x20, 0x9D, 0x00, 0x04, 0xE8, 0xD0, 0xFA, 0xA9, 0x0E, 0x8D, 0x86, 0x02, 0x60]);
+  put(0xFF81, [0x4C, 0x5B, 0xFF, 0x4C, 0xA3, 0xFD, 0x60, 0x60, 0x60, 0x4C, 0x15, 0xFD]);
+  if (breakJumpTable) put(0xFF84, [0x60]);
+  if (hangInCint) put(0xFF5B, [0x4C, 0x5B, 0xFF]);
+  if (jiffyColdStart) {
+    put(0xE394, [0x20, 0xB7, 0xE4]);
+    put(0xE4B7, [0x20, 0x53, 0xE4, 0xA9, 0x72, 0x85, 0xB0, 0x60]);
+  }
+  put(0xFFFA, [0x47, 0xFE, 0xE2, 0xFC, 0x48, 0xFF]);
+  basic[0] = 0x94; basic[1] = 0xE3;
+  fs.writeFileSync(path.join(romDir, 'kernal'), kernal);
+  fs.writeFileSync(path.join(romDir, 'basic'), basic);
+  return romDir;
+}
+
+test('an RSID runs on the C64 ROMs given, booted before the tune is written, and a ROM that fails the check is refused', { skip }, () => {
+  harness();
+  const roms = makeRoms();
+  // Init sets its own handler in $0314 and stores what the boot left: CINT's text color, RAMTAS's
+  // top of memory, BASIC's $2B and $B0. The handler counts into $D400 and leaves through $EA31.
+  const handler = 0x1055;
+  const rsid = makePsid({ magic: 'RSID', loadInHeader: false, speed: 0, play: 0, songs: 1, initCode: [0x4C, 0x32, 0x10], moreCode: [
+    0x78, 0xA9, handler & 0xFF, 0x8D, 0x14, 0x03, 0xA9, handler >> 8, 0x8D, 0x15, 0x03,
+    0xAD, 0x86, 0x02, 0x8D, 0x01, 0xD4, 0xAD, 0x84, 0x02, 0x8D, 0x02, 0xD4, 0xA5, 0x2B, 0x8D, 0x03, 0xD4, 0xA5, 0xB0, 0x8D, 0x04, 0xD4, 0x58, 0x60,
+    0xEE, 0x31, 0x10, 0xAD, 0x31, 0x10, 0x8D, 0x00, 0xD4, 0x4C, 0x31, 0xEA,
+  ] });
+  const got = traceOf(rsid, ['-n', '20', '--roms', roms]);
+  assert.equal(got.status, 0, got.stderr);
+  const booted = [[0xD401, 0x0E], [0xD402, 0xA0], [0xD403, 0x01]];
+  assert.deepEqual(got.writes.slice(0, 4).map((w) => w.slice(1)), [...booted, [0xD404, 0x00]]);
+  const counts = got.writes.filter((w) => w[1] === 0xD400);
+  assert.ok(counts.length >= 20, `${counts.length} interrupts`);
+  assert.deepEqual(counts.map((w) => w[2]), counts.map((_, i) => i + 1));
+  // IOINIT's timer period; each interrupt lands somewhere in the idle JMP's three cycles.
+  const span = counts.at(-1)[0] - counts[0][0];
+  assert.ok(Math.abs(span - (counts.length - 1) * 0x4026) <= 2, `${span} cycles for ${counts.length - 1} periods`);
+  assert.deepEqual(traceOf(rsid, ['-n', '20', '--roms', roms, '--no-fast-idle']).writes, got.writes);
+
+  // A KERNAL whose BASIC cold start calls a routine of its own first boots through it.
+  const jiffy = traceOf(rsid, ['-n', '20', '--roms', makeRoms({ name: 'jiffy', jiffyColdStart: true })]);
+  assert.equal(jiffy.status, 0, jiffy.stderr);
+  assert.deepEqual(jiffy.writes.slice(0, 4).map((w) => w.slice(1)), [...booted, [0xD404, 0x72]]);
+
+  const bad = traceOf(rsid, ['-n', '1', '--roms', makeRoms({ name: 'bad', breakJumpTable: true })]);
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /not a C64's KERNAL and BASIC/);
+
+  // A boot that never reaches its wait leaves the tune on the pseudo-KERNAL, which still plays it.
+  const hung = spawnSync(harness(), [rsid, '--trace', '-n', '20', '--roms', makeRoms({ name: 'hung', hangInCint: true })], { encoding: 'utf8' });
+  assert.equal(hung.status, 0, hung.stderr);
+  assert.match(hung.stdout, /^# the ROMs' boot timed out/m);
+  assert.ok(hung.stdout.split(/\r?\n/).filter((l) => / D400 /.test(l)).length >= 10, hung.stdout.slice(0, 400));
+
+  // A PSID keeps the pseudo-KERNAL.
+  const psid = makePsid();
+  assert.deepEqual(traceOf(psid, ['-n', '50', '--roms', roms]).writes, traceOf(psid, ['-n', '50']).writes);
+});
+
 test("CIA 2's serial data register reads back, its port A reads the serial lines the C64 drives, and a timer counts from $FFFF", { skip }, () => {
   harness();
   // DDR $3F, then $DD00 = $07 (lines released), $17 (clock pulled low), $27 (data pulled low),
