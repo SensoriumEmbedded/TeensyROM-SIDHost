@@ -445,12 +445,20 @@ SID_HOT void SidMachine::tick()
    const bool logRead = reads_ && rw && (addr < 2 || (addr >= 0xD000 && addr < 0xE000 && (cpuPort_ & 7) != 0 && (cpuPort_ & 4)));
 
    // Both CIAs tick every cycle; the one addressed this cycle also sees the bus.
-   // Their ports read as all ones: no key held, nothing on the serial bus.
+   // CIA 1's ports read as all ones: no key held, no joystick. CIA 2's port A reads the serial
+   // bus's clock and data lines in bits 6 and 7, which only the C64 drives: a 1 in bit 4 or 5,
+   // or an input pin, pulls its line low. After IOINIT $DD00 reads $97, as on a C64. The pins
+   // matter only to a read, which the CIA answers from the same tick, so only then are they set.
    uint64_t p = pins_ & (0xFFFFFFULL | M6502_RW);
    M6526_SET_PAB(p, 0xFF, 0xFF);
    uint64_t p1 = p, p2 = p;
    if (ciaSel_ == 1) p1 |= M6526_CS;
-   if (ciaSel_ == 2) p2 |= M6526_CS;
+   if (ciaSel_ == 2)
+   {
+      const uint8_t serial = (uint8_t)(cia2_.pa.reg | ~cia2_.pa.ddr);
+      M6526_SET_PAB(p2, (uint8_t)(0x3F | ((serial & 0x10) ? 0 : 0x40) | ((serial & 0x20) ? 0 : 0x80)), 0xFF);
+      p2 |= M6526_CS;
+   }
    p1 = m6526_tick(&cia1_, p1);
    p2 = m6526_tick(&cia2_, p2);
    if (rw && ciaSel_)

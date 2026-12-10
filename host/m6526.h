@@ -255,6 +255,7 @@ typedef struct {
     m6526_timer_t tb;
     m6526_int_t intr;
     uint64_t pins;
+    uint8_t sdr;        // Local change (SIDHost): the serial data register, see _m6526_write
 } m6526_t;
 
 // extract 8-bit data bus from 64-bit pins
@@ -300,7 +301,7 @@ static void _m6526_init_port(m6526_port_t* p) {
 
 static void _m6526_init_timer(m6526_timer_t* t) {
     t->latch = 0xFFFF;
-    t->counter = 0;
+    t->counter = 0xFFFF;    // Local change (SIDHost): as VICE resets it; a timer started without a load counts from here
     t->cr = 0;
     t->t_bit = 0;
     t->t_out = 0;
@@ -336,6 +337,7 @@ void m6526_reset(m6526_t* c) {
     _m6526_init_timer(&c->tb);
     _m6526_init_interrupt(&c->intr);
     c->pins = 0;
+    c->sdr = 0;     // Local change (SIDHost)
 }
 
 /*--- delay-pipeline macros ---*/
@@ -682,6 +684,9 @@ static uint8_t _m6526_read(m6526_t* c, uint8_t addr) {
             /* force-load bit always returns zero */
             data = c->tb.cr & ~(1<<4);
             break;
+        case M6526_REG_SDR:     // Local change (SIDHost)
+            data = c->sdr;
+            break;
     }
     return data;
 }
@@ -745,6 +750,12 @@ static void _m6526_write(m6526_t* c, uint8_t addr, uint8_t data) {
             break;
         case M6526_REG_CRB:
             _m6526_write_cr(&c->tb, data);
+            break;
+        /* Local change (SIDHost): the serial port does not shift (no CNT), but a write to the
+           serial data register reads back, as on the chip. Digi players store an RTI there and
+           end their NMI handler by executing CIA 2's registers. */
+        case M6526_REG_SDR:
+            c->sdr = data;
             break;
     }
 }

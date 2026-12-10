@@ -749,7 +749,10 @@ uint64_t m6502_tick(m6502_t* c, uint64_t pins) {
             if (0 != (c->irq_pip & 0x400)) {
                 c->brk_flags |= M6502_BRK_IRQ;
             }
-            if (0 != (c->nmi_pip & 0xFC00)) {
+            /* Local change (SIDHost): every bit above the first two cycles, not 0xFC00: an edge in the
+               cycle before an opcode fetch is kept as 0x200, and a 7-cycle instruction shifts it to
+               bit 16 before the next check, so the NMI was lost. */
+            if (0 != (c->nmi_pip & 0xFFFFFC00)) {
                 c->brk_flags |= M6502_BRK_NMI;
             }
             if (0 != (pins & M6502_RES)) {

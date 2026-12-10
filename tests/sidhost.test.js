@@ -521,6 +521,51 @@ test('a capture compares play call by play call, and a changed value, order or o
   }
 });
 
+// --trace: every SID write as [cycle, address, value].
+function traceOf(file, args) {
+  const ran = spawnSync(harness(), [file, '--trace', ...args], { encoding: 'utf8' });
+  return { status: ran.status, stderr: ran.stderr, writes: ran.stdout.split(/\r?\n/).filter((l) => l && !l.startsWith('#')).map((l) => l.split(' ').map((h, i) => parseInt(h, i ? 16 : 10))) };
+}
+
+test("CIA 2's serial data register reads back, its port A reads the serial lines the C64 drives, and a timer counts from $FFFF", { skip }, () => {
+  harness();
+  // DDR $3F, then $DD00 = $07 (lines released), $17 (clock pulled low), $27 (data pulled low),
+  // each read back into $D404-$D406; $40 into $DD0C, read back into $D407. Then timer A starts
+  // with no load and is polled until it underflows, into $D408.
+  const read = (v, reg) => [0xA9, v, 0x8D, 0x00, 0xDD, 0xAD, 0x00, 0xDD, 0x8D, reg, 0xD4];
+  const file = makePsid({ initCode: [0x4C, 0x32, 0x10], moreCode: [
+    0xA9, 0x3F, 0x8D, 0x02, 0xDD, ...read(0x07, 0x04), ...read(0x17, 0x05), ...read(0x27, 0x06),
+    0xA9, 0x40, 0x8D, 0x0C, 0xDD, 0xAD, 0x0C, 0xDD, 0x8D, 0x07, 0xD4,
+    0xA9, 0x01, 0x8D, 0x0E, 0xDD, 0xAD, 0x0D, 0xDD, 0x29, 0x01, 0xF0, 0xF9, 0x8D, 0x08, 0xD4, 0x60,
+  ] });
+  const got = traceOf(file, ['-n', '5']);
+  assert.equal(got.status, 0, got.stderr);
+  const mine = got.writes.filter((w) => w[1] >= 0xD404 && w[1] <= 0xD408);
+  assert.deepEqual(mine.map((w) => w.slice(1)), [[0xD404, 0xC7], [0xD405, 0x97], [0xD406, 0x67], [0xD407, 0x40], [0xD408, 0x01]]);
+  const counted = mine[4][0] - mine[3][0];
+  assert.ok(counted > 0x10000 && counted < 0x10000 + 40, `${counted} cycles to the first underflow`);
+});
+
+test('an NMI edge just before a 7-cycle instruction is taken', { skip }, () => {
+  harness();
+  // CIA 2's timer A raises an NMI every 62 cycles while the tune runs INC $2000,X (7 cycles) in a
+  // loop, so the edge lands in every cycle of it in turn. The handler counts into $D400.
+  const nmi = 0x1075;
+  const file = makePsid({ magic: 'RSID', loadInHeader: false, speed: 0, play: 0, songs: 1, initCode: [0x4C, 0x32, 0x10], moreCode: [
+    0x78, 0xA9, 0x35, 0x85, 0x01, 0xA9, nmi & 0xFF, 0x8D, 0xFA, 0xFF, 0xA9, nmi >> 8, 0x8D, 0xFB, 0xFF,
+    0xA9, 0x7F, 0x8D, 0x0D, 0xDD, 0xA9, 0x3D, 0x8D, 0x04, 0xDD, 0xA9, 0x00, 0x8D, 0x05, 0xDD,
+    0xA9, 0x11, 0x8D, 0x0E, 0xDD, 0xA9, 0x81, 0x8D, 0x0D, 0xDD,
+    ...Array(8).fill([0xFE, 0x00, 0x20]).flat(), 0x4C, 0x5A, 0x10,
+    0x48, 0xEE, 0x31, 0x10, 0xAD, 0x31, 0x10, 0x8D, 0x00, 0xD4, 0xAD, 0x0D, 0xDD, 0x68, 0x40,
+  ] });
+  const got = traceOf(file, ['-n', '2']);
+  assert.equal(got.status, 0, got.stderr);
+  const counts = got.writes.filter((w) => w[1] === 0xD400);
+  assert.ok(counts.length > 500, `${counts.length} NMIs`);
+  const gaps = counts.slice(1).map((w, i) => w[0] - counts[i][0]);
+  assert.ok(Math.max(...gaps) < 62 + 8, `an NMI was lost: gaps up to ${Math.max(...gaps)} cycles`);
+});
+
 test('headers the format description says to reject are rejected', { skip }, () => {
   harness();
   const rsid = run(makePsid({ magic: 'RSID' }), ['-n', '1']); // RSID with a header load address, play address and speed bits
