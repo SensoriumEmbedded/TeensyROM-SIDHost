@@ -56,7 +56,7 @@ extern "C" uint32_t set_arm_clock(uint32_t frequency);
 
 // The host's own version, bumped by hand as the core's TRVersion is. The core it was built
 // against shows on the Stats view.
-#define SIDHostVersion "0.1.0"   //*VERSION*
+#define SIDHostVersion "0.2.0"   //*VERSION*
 
 __attribute__((used, section(".vmhostid")))
 const VmHostId vmHostId = { VM_HOSTID_MAGIC, VM_ABI, 0, 0, "SIDHost", VM_HOST_CODE_FLOOR };
