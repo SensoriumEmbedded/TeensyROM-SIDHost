@@ -27,8 +27,7 @@ still being built, and some tunes play wrong or not at all. Check the lists belo
 * PSID tunes, 94 % of HVSC. The emulator is checked against siddump across the whole
   collection, and against bus captures from a real C64.
 * RSID tunes, on your machine's own KERNAL and BASIC.
-* C64 BASIC tunes, run by your machine's own BASIC. Most of them play at about half
-  speed for now: see the first item below.
+* C64 BASIC tunes, run by your machine's own BASIC.
 * Five views, the built-in player's keys, voice muting and speed control.
 * Tested so far on a C64 Ultimate, a C64 with a Kawari (NTSC and PAL) and an NTSC C128.
 
@@ -36,10 +35,6 @@ still being built, and some tunes play wrong or not at all. Check the lists belo
 
 Roughly in the order they will come:
 
-* **BASIC tunes at full speed.** Most of the 579 HVSC tunes written in BASIC play their
-  notes from BASIC itself, which keeps the C64's processor busy every cycle. That is more
-  than the TeensyROM emulates in real time today, so they play at about half speed. Tunes
-  whose BASIC only starts a machine-code player already play at full speed.
 * **Badline timing.** Today some RSID tunes timed to the raster drift a little from a
   real C64's timing. With badlines in the emulator they play as on a C64.
 * **The silent tunes.** Today about 185 RSID tunes play nothing. They will be fixed cause
