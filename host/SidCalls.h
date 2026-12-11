@@ -123,3 +123,14 @@ private:
    uint8_t head_ = 0, count_ = 0;
    uint32_t number_ = 0;
 };
+
+// Whether thread mode may emulate, at ARM cycle `now`, the frame whose cycle 0 is due at `at`, with
+// frames periodArm long: once it is due within two frame periods, as far ahead as the pair runs
+// while its frames play. The player passes over a frame with no call as soon as it reaches it
+// (SidBus.h), so through a silence (an RSID's, or a BASIC tune's set-up) the pair alone would not
+// hold the emulator back: the frames' times would run ahead of the clock until they passed the
+// 2^31 cycles the player compares across, and the silence would play short.
+inline bool sidFrameDue(uint32_t at, uint32_t now, uint32_t periodArm)
+{
+   return (int32_t)(at - now) < (int32_t)(2 * periodArm);
+}

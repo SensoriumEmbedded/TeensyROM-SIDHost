@@ -398,6 +398,12 @@ static FLASHMEM SidFrame EmptySlot(uint8_t n)
                    SlotCallsMax, SlotWritesMax, 0, 0, 0, 0, false, 0};
 }
 
+// A frame's length at the playback speed, in ARM cycles, 16.16.
+static FLASHMEM uint64_t FramePeriodQ16()
+{
+   return ((uint64_t)Machine.cyclesPerFrame() * SidPlayer::ArmPerCycleQ16 * Speed.inverse) >> 16;
+}
+
 // Hands a frame to the player with the time it is due. A frame the player cannot start in time
 // means the emulator fell behind: the clock starts again from the time the player gives it, a
 // tempo glitch instead of a burst of calls played back to back.
@@ -411,7 +417,7 @@ static FLASHMEM void QueueFrame(const SidFrame *f)
       Underruns++;
       NextBaseQ16 = (uint64_t)base << 16;
    }
-   NextBaseQ16 += ((uint64_t)Machine.cyclesPerFrame() * SidPlayer::ArmPerCycleQ16 * Speed.inverse) >> 16;
+   NextBaseQ16 += FramePeriodQ16();
 }
 
 static FLASHMEM const SidFrame *EmulateFrame()
@@ -520,7 +526,9 @@ static FLASHMEM void TogglePause()
    ShowSong();
 }
 
-// Frees the slots the player is done with and fills them: the emulator stays one frame ahead.
+// Frees the slots the player is done with and fills them, each once sidFrameDue lets it: the
+// emulator stays a frame ahead of the player, and through a silence no more than two frame
+// periods ahead of the clock.
 // The frames the player is done with feed the visuals: SID 1's registers, the model, and while
 // the spectrum shows, its samples up to each write.
 static FLASHMEM void ServicePlayback()
@@ -565,7 +573,8 @@ static FLASHMEM void ServicePlayback()
       VisTotalArm[view] += spent;
       if (spent > VisMaxArm[view]) VisMaxArm[view] = spent;
    }
-   if (Frames.ready() < 2) QueueFrame(EmulateFrame());
+   if (Frames.ready() < 2 && sidFrameDue((uint32_t)(NextBaseQ16 >> 16), ARM_DWT_CYCCNT, (uint32_t)(FramePeriodQ16() >> 16)))
+      QueueFrame(EmulateFrame());
 }
 
 static FLASHMEM void ShowPlayStats()

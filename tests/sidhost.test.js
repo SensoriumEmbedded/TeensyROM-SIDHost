@@ -892,6 +892,16 @@ test('playback speed steps as the menu player does and retimes the calls, not th
   assert.match(ran.stdout, /^PASS: speed/);
 });
 
+test('a silence plays its full length: its frames are emulated no sooner than a pair that plays, and none counts as an underrun', { skip }, () => {
+  const exe = path.join(dir, 'pace');
+  const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
+    path.join(import.meta.dirname, 'pace_test.cpp')], { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const ran = spawnSync(exe, { encoding: 'utf8' });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^PASS: pace/);
+});
+
 test('the spectrum puts each tone in its band at its level, through the filter and volume', { skip }, () => {
   const exe = path.join(dir, 'spectrum');
   const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
