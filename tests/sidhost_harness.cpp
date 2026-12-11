@@ -41,7 +41,8 @@ static void usage()
       "  --blank       with --native or --write-cap: the prologue turns the screen off, as a capture does\n"
       "  --write-cap <file>  write the writes of -n frames, play markers included, as a capture file\n"
       "  --compare <file>    compare a capture file with this emulation, play call by play call\n"
-      "  --roms <dir>  an RSID runs on these ROMs: <dir>/kernal and <dir>/basic, or VICE's file names there\n");
+      "  --roms <dir>  an RSID runs on these ROMs: <dir>/kernal and <dir>/basic, or VICE's file names there;\n"
+      "                a C64 BASIC tune runs only on them\n");
 }
 
 // The first of the names that opens, read whole into an 8 KB ROM.
@@ -291,7 +292,7 @@ int main(int argc, char **argv)
 
    SidHeader h;
    if (!sidParse(file.data(), (uint32_t)file.size(), h)) { printf("# unsupported: header rejected\n"); return 3; }
-   if (h.basic) { printf("# unsupported: C64 BASIC tune\n"); return 3; }
+   if (h.basic && !romDir) { printf("# unsupported: C64 BASIC tune without --roms\n"); return 3; }
    if (song < 0) song = h.startSong - 1;
    if (song >= h.songs) { printf("# no such song\n"); return 2; }
    const bool ntsc = clock ? clock == 2 : h.clock == 2;
@@ -364,7 +365,7 @@ int main(int argc, char **argv)
           ntsc ? "NTSC" : "PAL", clock ? " (forced)" : "", sidSpeedIsCia(h, (uint16_t)song) ? "CIA" : "VBI",
           m.driverPage() << 8, rowsPerFrame ? "frames" : "calls");
    printf("# name \"%s\" author \"%s\" released \"%s\"\n", h.name, h.author, h.released);
-   if (romDir && h.rsid && !m.realRoms()) printf("# the ROMs' boot timed out: the tune runs on the pseudo-KERNAL\n");
+   if (romDir && h.rsid && !m.realRoms()) printf(h.basic ? "# the ROMs' boot timed out: a BASIC tune cannot run\n" : "# the ROMs' boot timed out: the tune runs on the pseudo-KERNAL\n");
 
    if (calls)
    {

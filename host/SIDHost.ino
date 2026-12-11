@@ -318,7 +318,6 @@ static FLASHMEM void LoadTune()
    f.close();
    if (!read) { strcpy(Status, "File too large or unreadable"); return; }
    if (!sidParse(file, size, Tune)) { strcpy(Status, "Header rejected"); return; }
-   if (Tune.basic) { strcpy(Status, "C64 BASIC tune: not yet"); return; }
    TuneLoaded = true;
    CurrentSong = (uint8_t)(Tune.startSong - 1);
 }
@@ -379,7 +378,8 @@ static FLASHMEM SidMachineMem EmuMem()
 
 // An RSID runs on the machine's own KERNAL and BASIC, read once a launch while the stub holds $01
 // at $37. One tune a launch, so they go where a PSID's pseudo-KERNAL is built. A KERNAL the driver
-// cannot call into leaves the tune on the pseudo-KERNAL.
+// cannot call into leaves the tune on the pseudo-KERNAL, which has no BASIC: a BASIC tune stays
+// silent.
 static FLASHMEM void ReadRoms()
 {
    RomsRead = true;
@@ -388,8 +388,8 @@ static FLASHMEM void ReadRoms()
       read = C64Dma(DMA_READ, 0xA000, (uint8_t *)EmuBasicAddr, 0x2000, DMA_ADDR_INCREMENT) &&
              C64Dma(DMA_READ, 0xE000, (uint8_t *)EmuKernAddr, 0x2000, DMA_ADDR_INCREMENT);
    RomsReal = read && SidMachine::romsUsable((const uint8_t *)EmuKernAddr, (const uint8_t *)EmuBasicAddr);
-   if (!read) RomsNote = "ROMs not read: pseudo-KERNAL";
-   else if (!RomsReal) RomsNote = "KERNAL not recognized: pseudo-KERNAL";
+   if (!read) RomsNote = Tune.basic ? "ROMs not read: BASIC tune silent" : "ROMs not read: pseudo-KERNAL";
+   else if (!RomsReal) RomsNote = Tune.basic ? "KERNAL not recognized: BASIC tune silent" : "KERNAL not recognized: pseudo-KERNAL";
 }
 
 static FLASHMEM SidFrame EmptySlot(uint8_t n)
@@ -692,13 +692,17 @@ static FLASHMEM void Capture(bool screenOn)
    // On the real ROMs the emulated machine booted, and the stub's start-up left the real one
    // differently (no BASIC set-up, the top of memory below the cartridge): pages 0 and 2 and the
    // vectors in page 3 go over as the emulated boot left them. The stub's loop is above them.
+   // A BASIC tune also needs what BASIC's set-up left around it: the marks above BASIC's stack,
+   // and the zero before the program, where RUN starts reading.
    const bool booted = !Machine.realRoms() ||
                        (C64Dma(DMA_WRITE, 0x0002, ram + 0x0002, 0xFE, DMA_ADDR_INCREMENT) &&
                         C64Dma(DMA_WRITE, 0x0200, ram + 0x0200, 0x100, DMA_ADDR_INCREMENT) &&
-                        C64Dma(DMA_WRITE, 0x0300, ram + 0x0300, StubReadyAddr - 0x0300, DMA_ADDR_INCREMENT));
+                        C64Dma(DMA_WRITE, 0x0300, ram + 0x0300, StubReadyAddr - 0x0300, DMA_ADDR_INCREMENT) &&
+                        (!Tune.basic || C64Dma(DMA_WRITE, 0x01FC, ram + 0x01FC, 2, DMA_ADDR_INCREMENT)));
+   const uint16_t from = Tune.basic ? (uint16_t)(Tune.loadAddr - 1) : Tune.loadAddr;
    const bool sent = C64Dma(DMA_WRITE, 0xD018, &charset, 1, DMA_ADDR_FIXED) && ResetRealSid() && booted &&
                      C64Dma(DMA_WRITE, page, ram + page, 256, DMA_ADDR_INCREMENT) &&
-                     C64Dma(DMA_WRITE, Tune.loadAddr, ram + Tune.loadAddr, Tune.loadEnd - Tune.loadAddr + 1u, DMA_ADDR_INCREMENT) &&
+                     C64Dma(DMA_WRITE, from, ram + from, Tune.loadEnd - from + 1u, DMA_ADDR_INCREMENT) &&
                      C64Dma(DMA_WRITE, 0xFFFA, ram + 0xFFFA, 6, DMA_ADDR_INCREMENT) &&
                      C64Dma(DMA_WRITE, 0x02A6, ram + 0x02A6, 1, DMA_ADDR_INCREMENT) &&
                      C64Dma(DMA_WRITE, StubVectorAddr, vector, sizeof vector, DMA_ADDR_INCREMENT) &&
@@ -1014,7 +1018,7 @@ FLASHMEM void loop()
          if (RomsReal && Tune.rsid && !Machine.realRoms())
          {
             RomsReal = false;   // the boot timed out, and the pseudo-KERNAL is built over the ROMs now
-            RomsNote = "KERNAL did not boot: pseudo-KERNAL";
+            RomsNote = Tune.basic ? "KERNAL did not boot: BASIC tune silent" : "KERNAL did not boot: pseudo-KERNAL";
          }
       }
       if (!CaptureNote[0] && RomsNote) Canvas.line(21, RomsNote, 10);

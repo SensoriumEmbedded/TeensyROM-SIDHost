@@ -532,7 +532,10 @@ function traceOf(file, args) {
 // IOINIT starts CIA 1's timer A at $4025 with its interrupt, RESTOR points $0314 at $EA31, CINT
 // clears $0400-$04FF and sets the text color to $0E, BASIC's $E3BF sets $2B to 1. Everything else
 // is RTS. With jiffyColdStart, BASIC's cold start first calls a routine at $E4B7 that calls $E453
-// and sets $B0 to $72, as JiffyDOS's does.
+// and sets $B0 to $72, as JiffyDOS's does. For a BASIC tune: SETMSG stores A with bit 6 set in
+// $9D, CLR copies VARTAB to ARYTAB, and NEWSTT stores what the driver left into $D400-$D40A (the
+// song, TXTTAB, ARYTAB, the first two links, $9D, the interrupt flag), then counts interrupts
+// into $D409 from its own handler and waits, as a program that ends waits in READY.
 function makeRoms({ name = 'roms', breakJumpTable = false, hangInCint = false, jiffyColdStart = false } = {}) {
   const romDir = path.join(dir, name);
   fs.mkdirSync(romDir, { recursive: true });
@@ -555,7 +558,17 @@ function makeRoms({ name = 'roms', breakJumpTable = false, hangInCint = false, j
     put(0xE4B7, [0x20, 0x53, 0xE4, 0xA9, 0x72, 0x85, 0xB0, 0x60]);
   }
   put(0xFFFA, [0x47, 0xFE, 0xE2, 0xFC, 0x48, 0xFF]);
+  put(0xFF90, [0x09, 0x40, 0x85, 0x9D, 0x60]);
   basic[0] = 0x94; basic[1] = 0xE3;
+  const basicPut = (addr, bytes) => Buffer.from(bytes).copy(basic, addr - 0xA000);
+  basicPut(0xA659, [0xA5, 0x2D, 0x85, 0x2F, 0xA5, 0x2E, 0x85, 0x30, 0x60]);
+  const store = (from, reg) => [...(from < 0x100 ? [0xA5, from] : [0xAD, from & 0xFF, from >> 8]), 0x8D, reg, 0xD4];
+  const handler = 0xA900, wait = 0xA7AE + 68;   // the JMP to itself after the stores
+  basicPut(0xA7AE, [...store(0x030C, 0x00), ...store(0x2B, 0x01), ...store(0x2C, 0x02), ...store(0x2F, 0x03), ...store(0x30, 0x04),
+    ...store(0x0801, 0x05), ...store(0x0802, 0x06), ...store(0x9D, 0x07), ...store(0x0808, 0x0A),
+    0x08, 0x68, 0x29, 0x04, 0x8D, 0x08, 0xD4,
+    0x78, 0xA9, handler & 0xFF, 0x8D, 0x14, 0x03, 0xA9, handler >> 8, 0x8D, 0x15, 0x03, 0x58, 0x4C, wait & 0xFF, wait >> 8]);
+  basicPut(handler, [0xE6, 0x02, 0xA5, 0x02, 0x8D, 0x09, 0xD4, 0x4C, 0x31, 0xEA]);
   fs.writeFileSync(path.join(romDir, 'kernal'), kernal);
   fs.writeFileSync(path.join(romDir, 'basic'), basic);
   return romDir;
@@ -602,6 +615,47 @@ test('an RSID runs on the C64 ROMs given, booted before the tune is written, and
   // A PSID keeps the pseudo-KERNAL.
   const psid = makePsid();
   assert.deepEqual(traceOf(psid, ['-n', '50', '--roms', roms]).writes, traceOf(psid, ['-n', '50']).writes);
+});
+
+// A C64 BASIC tune: 10 PRINT 1, 20 END, both lines linked to $1234, which the load fixes.
+function makeBasicSid({ songs = 3 } = {}) {
+  const header = Buffer.alloc(0x7C);
+  header.write('RSID', 0, 'latin1');
+  header.writeUInt16BE(2, 4);
+  header.writeUInt16BE(0x7C, 6);
+  header.writeUInt16BE(songs, 0x0E);
+  header.writeUInt16BE(1, 0x10);
+  header.writeUInt16BE(0x0006, 0x76);   // C64 BASIC, PAL
+  const program = [0x34, 0x12, 10, 0, 0x99, 0x31, 0x00, 0x34, 0x12, 20, 0, 0x80, 0x00, 0x00, 0x00];
+  const file = path.join(dir, `b${Math.random().toString(36).slice(2)}.sid`);
+  fs.writeFileSync(file, Buffer.concat([header, Buffer.from([0x01, 0x08, ...program])]));
+  return file;
+}
+
+test('a BASIC tune is loaded and RUN on the C64 ROMs given, and cannot run without them', { skip }, () => {
+  harness();
+  const roms = makeRoms({ name: 'basicRoms' });
+  const tune = makeBasicSid();
+  const got = traceOf(tune, ['-n', '20', '-a', '2', '--roms', roms]);
+  assert.equal(got.status, 0, got.stderr);
+  // The song in $030C, TXTTAB at the program, VARTAB past its end (ARYTAB after CLR), the lines
+  // relinked, SETMSG called with 0, interrupts on.
+  assert.deepEqual(got.writes.slice(0, 10).map((w) => w.slice(1)), [[0xD400, 2], [0xD401, 0x01], [0xD402, 0x08], [0xD403, 0x10],
+    [0xD404, 0x08], [0xD405, 0x08], [0xD406, 0x08], [0xD407, 0x40], [0xD40A, 0x0E], [0xD408, 0x00]]);
+  const counts = got.writes.filter((w) => w[1] === 0xD409);
+  assert.ok(counts.length >= 20, `${counts.length} interrupts`);
+  assert.deepEqual(counts.map((w) => w[2]), counts.map((_, i) => i + 1));
+  assert.deepEqual(traceOf(tune, ['-n', '20', '-a', '2', '--roms', roms, '--no-fast-idle']).writes, got.writes);
+
+  const noRoms = spawnSync(harness(), [tune, '--trace', '-n', '5'], { encoding: 'utf8' });
+  assert.equal(noRoms.status, 3);
+  assert.match(noRoms.stdout, /^# unsupported: C64 BASIC tune without --roms/m);
+
+  // A boot that never reaches its wait leaves no BASIC to run the tune: it stays silent.
+  const hung = spawnSync(harness(), [tune, '--trace', '-n', '20', '--roms', makeRoms({ name: 'basicHung', hangInCint: true })], { encoding: 'utf8' });
+  assert.equal(hung.status, 0, hung.stderr);
+  assert.match(hung.stdout, /^# the ROMs' boot timed out: a BASIC tune cannot run/m);
+  assert.equal(hung.stdout.split(/\r?\n/).filter((l) => l && !l.startsWith('#')).length, 0, hung.stdout.slice(0, 400));
 });
 
 test("CIA 2's serial data register reads back, its port A reads the serial lines the C64 drives, and a timer counts from $FFFF", { skip }, () => {

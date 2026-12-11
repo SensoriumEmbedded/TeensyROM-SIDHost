@@ -48,13 +48,15 @@ node tools/corpus-check.mjs --hvsc <C64Music> --siddump <siddump exe> --filter P
 With `SIDHOST_ROMS` set to a directory holding a C64 KERNAL and BASIC (`kernal`
 and `basic`, or VICE's `kernal-901227-03.bin` and `basic-901226-01.bin`, as in
 VICE's `data/C64`), RSIDs run on them as they do on the host (the harness's
-`--roms`); without it, on the pseudo-KERNAL. No Commodore ROM is in this repo.
+`--roms`), C64 BASIC tunes included; without it, on the pseudo-KERNAL, which has no
+BASIC. No Commodore ROM is in this repo.
 
 Without `--siddump` it is a smoke pass: `unsupported` (header rejected, or a
-C64 BASIC tune), `no-play` (the driver never reached play), `slow` (play spends
-frames in delay loops, so fewer rows arrived than asked), `silent` (every row
-all zero), `overflow` (more writes in a frame than the capture buffer holds),
-`crash`. With `--siddump` each tune's rows are compared field by field with
+C64 BASIC tune without `SIDHOST_ROMS`), `no-play` (the driver never reached
+play), `slow` (play spends frames in delay loops, so fewer rows arrived than
+asked), `silent` (every row all zero), `overflow` (more writes in a frame than
+the capture buffer holds), `crash`. With `--siddump` each tune's rows are
+compared field by field with
 [siddump](https://github.com/cadaver/siddump)'s table (frequency, waveform,
 ADSR and pulse per voice; filter cutoff, routing, type and volume), one row per
 play call on both sides; `near` means under 5% of rows differ, `mismatch` more.

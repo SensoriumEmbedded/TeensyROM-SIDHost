@@ -146,6 +146,38 @@ FLASHMEM void SidMachine::buildRoms()
 //            LDA #song LDX #0 LDY #0 JSR init CLI
 //   idle:    JMP idle
 //   nmi:     RTI
+//
+// A BASIC tune is LOADed and RUN. The load leaves the program's end in VARTAB and its lines
+// linked (written here); RUN turns the KERNAL's messages off, clears the variables and BASIC's
+// stack, and starts the interpreter at the first line. The tune reads its song from $030C, where
+// a SYS takes A from. It never comes back: a program that ends waits in BASIC's READY loop.
+//
+//   entry:   SEI CLD LDX #$FF TXS LDA #$2F STA $00 LDA #$37 STA $01
+//            LDA #$00 JSR SETMSG JSR CLR CLI JMP NEWSTT
+//   idle:    JMP idle
+//   nmi:     RTI
+//
+// Without the machine's own ROMs there is no BASIC to run it, and the driver idles instead.
+static constexpr uint16_t BasicTxtTab = 0x2B, BasicVarTab = 0x2D, BasicSong = 0x030C;
+static constexpr uint16_t BasicClr = 0xA659, BasicNewStt = 0xA7AE, KernalSetMsg = 0xFF90;
+
+// The links LOAD writes (BASIC's LNKPRG, $A533): each line's link points past the zero that ends it,
+// found from the line's fifth byte on. A link whose high byte is 0 ends the program.
+static FLASHMEM void relinkBasic(uint8_t *ram, uint16_t line)
+{
+   while (ram[(uint16_t)(line + 1)])
+   {
+      uint8_t y = 4;
+      unsigned scanned = 0;
+      do { y++; } while (ram[(uint16_t)(line + y)] && ++scanned < 256);
+      const uint16_t next = (uint16_t)(line + y + 1);
+      if (scanned >= 256 || next < line) return;   // the ROM would loop forever, or the next line wraps past $FFFF
+      ram[line] = (uint8_t)next;
+      ram[(uint16_t)(line + 1)] = (uint8_t)(next >> 8);
+      line = next;
+   }
+}
+
 FLASHMEM void SidMachine::installDriver(uint8_t song0)
 {
    const uint16_t base = (uint16_t)(driverPage_ << 8);
@@ -159,8 +191,17 @@ FLASHMEM void SidMachine::installDriver(uint8_t song0)
    if (realRoms_)
    {
       emit({0x78, 0xD8, 0xA2, 0xFF, 0x9A, 0xA9, 0x2F, 0x85, 0x00, 0xA9, 0x37, 0x85, 0x01});
-      emit({0xA9, song0, 0xA2, 0x00, 0xA0, 0x00, 0x20, lo(tune_.initAddr), hi(tune_.initAddr), 0x58});
-      idleAddr_ = (uint16_t)(base + n);
+      if (tune_.basic)
+      {
+         vec(BasicTxtTab, tune_.loadAddr);
+         vec(BasicVarTab, (uint16_t)(tune_.loadEnd + 1));
+         relinkBasic(mem_.ram, tune_.loadAddr);
+         mem_.ram[BasicSong] = song0;
+         emit({0xA9, 0x00, 0x20, lo(KernalSetMsg), hi(KernalSetMsg), 0x20, lo(BasicClr), hi(BasicClr), 0x58,
+               0x4C, lo(BasicNewStt), hi(BasicNewStt)});
+      }
+      else emit({0xA9, song0, 0xA2, 0x00, 0xA0, 0x00, 0x20, lo(tune_.initAddr), hi(tune_.initAddr), 0x58});
+      idleAddr_ = (uint16_t)(base + n);   // a BASIC tune never reaches it
       emit({0x4C, lo(idleAddr_), hi(idleAddr_)});
       const uint16_t nmi = (uint16_t)(base + n);
       emit({0x40});
@@ -173,7 +214,9 @@ FLASHMEM void SidMachine::installDriver(uint8_t song0)
       return;
    }
    emit({0x78, 0xD8, 0xA2, 0xFF, 0x9A, 0xA9, 0x2F, 0x85, 0x00, 0xA9, bankFor(tune_.initAddr), 0x85, 0x01});
-   emit({0xA9, song0, 0xA2, 0x00, 0xA0, 0x00, 0x20, lo(tune_.initAddr), hi(tune_.initAddr), 0x58});
+   emit({0xA9, song0, 0xA2, 0x00, 0xA0, 0x00});
+   if (!tune_.basic) emit({0x20, lo(tune_.initAddr), hi(tune_.initAddr)});
+   emit({0x58});
    const uint8_t idle = n;
    idleAddr_ = (uint16_t)(base + idle);
    emit({0x4C, lo(base + idle), hi(base + idle)});
