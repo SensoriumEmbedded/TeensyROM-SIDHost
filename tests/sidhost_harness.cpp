@@ -32,6 +32,7 @@ static void usage()
       "  --io-reads    print every read of $D000-$DFFF and $00/$01 as 'cycle pc addr value', per frame\n"
       "  --zero-regs   enter play with A=X=Y=0, as siddump does (experiment)\n"
       "  --no-fast-idle  tick every cycle of the driver's idle loop (the reference for the fast-forward)\n"
+      "  --no-lazy-cia   tick both CIAs every cycle (the reference for the lazy tick)\n"
       "  --calls       print each frame's bus calls, as the host replays them, and a summary\n"
       "  --call-stats  the summary only\n"
       "  --max-gap <n> cycles between two writes of one call, at most (default: the host's)\n"
@@ -229,7 +230,7 @@ int main(int argc, char **argv)
 {
    const char *path = nullptr;
    int song = -1, rows = 3000, maxFrames = -1, clock = 0;
-   bool trace = false, rowsPerFrame = false, rowsSet = false, flatIo = false, fixedReads = false, ioReads = false, zeroRegs = false, fastIdle = true;
+   bool trace = false, rowsPerFrame = false, rowsSet = false, flatIo = false, fixedReads = false, ioReads = false, zeroRegs = false, fastIdle = true, lazyCia = true;
    bool chip8580 = false;
    bool calls = false, callList = false, native = false, blank = false;
    const char *writeCapPath = nullptr, *comparePath = nullptr, *romDir = nullptr;
@@ -253,6 +254,7 @@ int main(int argc, char **argv)
       else if (a == "--io-reads") { ioReads = true; trace = true; }
       else if (a == "--zero-regs") zeroRegs = true;
       else if (a == "--no-fast-idle") fastIdle = false;
+      else if (a == "--no-lazy-cia") lazyCia = false;
       else if (a == "--calls") calls = callList = true;
       else if (a == "--call-stats") calls = true;
       else if (a == "--max-gap") maxGap = atol(next());
@@ -320,6 +322,7 @@ int main(int argc, char **argv)
    m.sidChip = chip8580 ? SidSynth::Mos8580 : SidSynth::Mos6581;
    m.zeroRegsAtPlay = zeroRegs;
    m.fastIdle = fastIdle;
+   m.lazyCia = lazyCia;
    if (ioReads) m.setReadLog(reads.data(), (uint32_t)reads.size());
    if (native) m.startNative((uint8_t)song, blank);
    else m.start((uint8_t)song);
@@ -459,6 +462,7 @@ int main(int argc, char **argv)
    if (!trace && m.mirrorWrites()) printf("# %u SID writes went through mirror addresses\n", m.mirrorWrites());
    if (!trace && m.portReads()) printf("# %u reads of $00/$01 by the tune\n", m.portReads());
    if (trace) printf("# %u idle cycles skipped\n", m.idleCyclesSkipped());
+   if (trace) printf("# %u CIA cycles left untouched\n", m.ciaCyclesUntouched());
    if (!trace && printed < rows)
    {
       const SidMachine::Probe q = m.probe();

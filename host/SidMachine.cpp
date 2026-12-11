@@ -249,10 +249,12 @@ FLASHMEM void SidMachine::installDriver(uint8_t song0)
 
 void SidMachine::ciaWrite(m6526_t &cia, uint8_t reg, uint8_t value)
 {
+   catchUp();
    uint64_t p = M6526_CS | (reg & M6526_RS);
    M6526_SET_DATA(p, value);
    M6526_SET_PAB(p, 0xFF, 0xFF);
    m6526_tick(&cia, p);
+   for (CiaLazy &z : lazy_) z.until = z.at;
 }
 
 bool SidMachine::ciaSpeed(uint8_t song0) const { return sidSpeedIsCia(tune_, song0) || tune_.rsid; }
@@ -283,7 +285,7 @@ FLASHMEM void SidMachine::begin(uint8_t song0)
    synth_.reset(0, 1 << 2);   // OSC3 and ENV3 show voice 3 alone
    synth_.chip = sidChip;
    playCalls_ = 0;
-   skipped_ = 0;
+   skipped_ = untouched_ = 0;
    loop_ = LoopTrack{};
    lastFetch_ = 0;
    lastIdle_ = cycle_;
@@ -291,6 +293,7 @@ FLASHMEM void SidMachine::begin(uint8_t song0)
    clearWrites();
    m6526_init(&cia1_);
    m6526_init(&cia2_);
+   for (CiaLazy &z : lazy_) z = CiaLazy{};
 
    m6502_desc_t desc{};
    desc.m6510_in_cb = portIn;
@@ -347,7 +350,9 @@ FLASHMEM bool SidMachine::boot(uint8_t song0)
    bootLoop_ = Loop;
    memcpy(mem_.ram + tune_.loadAddr, tune_.data, tune_.dataLen);
    installDriver(song0);
+   catchUp();
    cycle_ = 0;
+   for (CiaLazy &z : lazy_) z.at = z.until = 0;
    mirrorWrites_ = portReads_ = 0;
    loop_ = LoopTrack{};
    lastFetch_ = 0;
@@ -597,26 +602,22 @@ SID_HOT void SidMachine::tick()
    else write(addr, M6502_GET_DATA(pins_));
    const bool logRead = reads_ && rw && (addr < 2 || (addr >= 0xD000 && addr < 0xE000 && (cpuPort_ & 7) != 0 && (cpuPort_ & 4)));
 
-   // Both CIAs tick every cycle; the one addressed this cycle also sees the bus.
+   // The CIA addressed this cycle ticks and sees the bus; the other ticks unless it is left
+   // untouched (tickCia).
    // CIA 1's ports read as all ones: no key held, no joystick. CIA 2's port A reads the serial
    // bus's clock and data lines in bits 6 and 7, which only the C64 drives: a 1 in bit 4 or 5,
    // or an input pin, pulls its line low. After IOINIT $DD00 reads $97, as on a C64. The pins
    // matter only to a read, which the CIA answers from the same tick, so only then are they set.
-   uint64_t p = pins_ & (0xFFFFFFULL | M6502_RW);
-   M6526_SET_PAB(p, 0xFF, 0xFF);
-   uint64_t p1 = p, p2 = p;
-   if (ciaSel_ == 1) p1 |= M6526_CS;
+   if (ciaSel_ == 1 || (int32_t)(cycle_ - lazy_[0].until) >= 0) tickCia(cia1_, lazy_[0], ciaSel_ == 1 ? M6526_CS : 0, 0xFF);
    if (ciaSel_ == 2)
    {
       const uint8_t serial = (uint8_t)(cia2_.pa.reg | ~cia2_.pa.ddr);
-      M6526_SET_PAB(p2, (uint8_t)(0x3F | ((serial & 0x10) ? 0 : 0x40) | ((serial & 0x20) ? 0 : 0x80)), 0xFF);
-      p2 |= M6526_CS;
+      tickCia(cia2_, lazy_[1], M6526_CS, (uint8_t)(0x3F | ((serial & 0x10) ? 0 : 0x40) | ((serial & 0x20) ? 0 : 0x80)));
    }
-   p1 = m6526_tick(&cia1_, p1);
-   p2 = m6526_tick(&cia2_, p2);
+   else if ((int32_t)(cycle_ - lazy_[1].until) >= 0) tickCia(cia2_, lazy_[1], 0, 0xFF);
    if (rw && ciaSel_)
    {
-      const uint8_t d = M6526_GET_DATA(ciaSel_ == 1 ? p1 : p2);
+      const uint8_t d = M6526_GET_DATA(ciaSel_ == 1 ? cia1_.pins : cia2_.pins);
       M6502_SET_DATA(pins_, d);
       if ((addr & 0x0F) == M6526_REG_ICR && d) loop_.dirty = true;   // the read cleared what it returned
    }
@@ -635,8 +636,8 @@ SID_HOT void SidMachine::tick()
       if (line_ == rasterCmp_) { vicIrq_ |= 1; loop_.dirty = true; }
    }
 
-   const bool irq = (p1 & M6526_IRQ) || (vicIrq_ & vic_[0x1A] & 0x0F);
-   const bool nmi = p2 & M6526_IRQ;
+   const bool irq = lazy_[0].irq || (vicIrq_ & vic_[0x1A] & 0x0F);
+   const bool nmi = lazy_[1].irq;
    const uint64_t lines = (irq ? M6502_IRQ : 0) | (nmi ? M6502_NMI : 0);
    if (looping_ && ((pins_ ^ lines) & (M6502_IRQ | M6502_NMI))) loop_.dirty = true;
    pins_ = (pins_ & ~(M6502_IRQ | M6502_NMI)) | lines;
@@ -794,8 +795,9 @@ bool SidMachine::linesQuiet() const
 
 // The cycles from here, at most limit, that end IdleMargin short of the next event; 0 when a chip
 // is in a state the skip cannot carry forward.
-uint32_t SidMachine::eventSpan(uint32_t limit) const
+uint32_t SidMachine::eventSpan(uint32_t limit)
 {
+   catchUp();
    uint32_t span = limit;
    if (!ciaSpan(cia1_, span) || !ciaSpan(cia2_, span)) return 0;
    if (rasterCmp_ < linesPerFrame_)
@@ -810,7 +812,7 @@ uint32_t SidMachine::eventSpan(uint32_t limit) const
 }
 
 // At the fetch of the driver's JMP idle: the cycles that can be skipped, a multiple of its 3.
-uint32_t SidMachine::idleSpan(uint32_t limit) const
+uint32_t SidMachine::idleSpan(uint32_t limit)
 {
    return linesQuiet() ? eventSpan(limit) / 3 * 3 : 0;
 }
@@ -959,19 +961,58 @@ FLASHMEM bool SidMachine::countedBranch(uint16_t pc) const
    return countedLoop((uint16_t)(pc + 2 + (int8_t)offset), pc, count, branchOp);
 }
 
+// A CIA that only counts, advanced by cycles it was not ticked: its running timers count down.
+static void countDown(m6526_t &c, uint32_t cycles)
+{
+   if (!cycles) return;
+   bool running;
+   if (timerSteady(c.ta, M6526_TA_INMODE_PHI2(c.ta.cr), running) && running) c.ta.counter = (uint16_t)(c.ta.counter - cycles);
+   if (timerSteady(c.tb, M6526_TB_INMODE_PHI2(c.tb.cr), running) && running) c.tb.counter = (uint16_t)(c.tb.counter - cycles);
+}
+
 void SidMachine::skipCycles(uint32_t cycles)
 {
-   for (m6526_t *c : {&cia1_, &cia2_})
-   {
-      bool running;
-      if (timerSteady(c->ta, M6526_TA_INMODE_PHI2(c->ta.cr), running) && running) c->ta.counter = (uint16_t)(c->ta.counter - cycles);
-      if (timerSteady(c->tb, M6526_TB_INMODE_PHI2(c->tb.cr), running) && running) c->tb.counter = (uint16_t)(c->tb.counter - cycles);
-   }
+   catchUp();
+   countDown(cia1_, cycles);
+   countDown(cia2_, cycles);
+   for (CiaLazy &z : lazy_) z.at = cycle_ + cycles;
    const uint32_t at = lineCycle_ + cycles;
    line_ = (uint16_t)((line_ + at / cyclesPerLine_) % linesPerFrame_);
    lineCycle_ = (uint16_t)(at % cyclesPerLine_);
    cycle_ += cycles;
    skipped_ += cycles;
+}
+
+// The lazy CIA tick. A CIA costs more to tick than the 6510, and in most cycles it only counts:
+// its timers step down, and nothing loads, underflows, starts or stops, and no interrupt moves.
+// ciaSpan proves that for the idle skip, IdleMargin short of the next underflow; the same proof
+// lets tick() leave the CIA untouched while the CPU runs on, its line to the CPU held as it was.
+// A cycle the CPU addresses it, or the end of that room, catches its timers up (counted down by
+// the cycles it missed, as a skip does) and ticks it as before; so does anything that reads its
+// counters (eventSpan, skipCycles, ciaWrite).
+static constexpr uint32_t LazyRoom = 0x10000000;   // a CIA with no timer running: four minutes and more
+
+SID_HOT void SidMachine::tickCia(m6526_t &c, CiaLazy &z, uint64_t cs, uint8_t pa)
+{
+   const uint32_t missed = cycle_ - z.at;
+   countDown(c, missed);
+   untouched_ += missed;
+   uint64_t p = (pins_ & (0xFFFFFFULL | M6502_RW)) | cs;
+   M6526_SET_PAB(p, pa, 0xFF);
+   p = m6526_tick(&c, p);
+   z.irq = (p & M6526_IRQ) != 0;
+   z.at = cycle_ + 1;
+   uint32_t room = LazyRoom;
+   z.until = lazyCia && ciaSpan(c, room) ? z.at + room : z.at;
+}
+
+void SidMachine::catchUp()
+{
+   const uint32_t missed1 = cycle_ - lazy_[0].at, missed2 = cycle_ - lazy_[1].at;
+   countDown(cia1_, missed1);
+   countDown(cia2_, missed2);
+   untouched_ += missed1 + missed2;
+   lazy_[0].at = lazy_[1].at = cycle_;
 }
 
 SID_HOT void SidMachine::runFrame()

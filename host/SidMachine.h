@@ -118,7 +118,13 @@ public:
    // tune's that repeats unchanged, up to the next event that can end it. Off, every cycle is
    // ticked: the reference the harness compares with.
    bool fastIdle = true;
+   // A CIA that only counts is not ticked until the CPU addresses it or its next event nears (see
+   // tickCia). Off, both tick every cycle: the reference the harness compares with. Set it before
+   // start(): a CIA already left untouched stays so until its next tick.
+   bool lazyCia = true;
    uint32_t idleCyclesSkipped() const { return skipped_; }  // since start(): what fastIdle saved
+   // Since start(), both CIAs: what lazyCia saved, the cycles not yet caught up included.
+   uint32_t ciaCyclesUntouched() const { return untouched_ + (cycle_ - lazy_[0].at) + (cycle_ - lazy_[1].at); }
    // The driver's marker stores go into the write buffer too, as writes to DRIVER_MARKER,
    // so a trace splits into play calls the way a capture of a real C64 does.
    bool recordMarker = false;
@@ -139,18 +145,26 @@ private:
    bool ciaSpeed(uint8_t song0) const;
    static uint8_t bankFor(uint16_t addr);
    void record(uint16_t a, uint8_t v);
-   uint32_t idleSpan(uint32_t limit) const;
+   uint32_t idleSpan(uint32_t limit);
    uint32_t loopSpan(uint16_t pc, uint16_t from, uint32_t limit);
    uint32_t delaySpan(uint16_t pc, uint8_t count, uint32_t limit);
    bool countedBranch(uint16_t pc) const;
    bool codeByte(uint16_t a, uint8_t &op) const;
    bool countedLoop(uint16_t top, uint16_t branch, uint8_t &count, uint8_t &branchOp) const;
    uint32_t countOn(uint8_t count, uint8_t branchOp, uint32_t most);
-   uint32_t eventSpan(uint32_t limit) const;
+   uint32_t eventSpan(uint32_t limit);
    bool linesQuiet() const;
    void loopVisit(bool quiet);
    void loopReadUntil(uint32_t until) { if ((int32_t)(until - loop_.ioUntil) < 0) loop_.ioUntil = until; }
    void skipCycles(uint32_t cycles);
+   struct CiaLazy
+   {
+      uint32_t at = 0;      // the CIA's state stands at this cycle: the ones before it are applied
+      uint32_t until = 0;   // it may be left untouched in the cycles before this one
+      bool irq = false;     // its interrupt line, as its last tick left it
+   };
+   void tickCia(m6526_t &c, CiaLazy &z, uint64_t cs, uint8_t pa);
+   void catchUp();
 
    SidMachineMem mem_{};
    bool ntsc_ = false;
@@ -166,6 +180,7 @@ private:
 
    m6502_t cpu_{};
    m6526_t cia1_{}, cia2_{};
+   CiaLazy lazy_[2]{};
    uint64_t pins_ = 0;
    uint8_t cpuPort_ = 0x37;
    uint8_t ciaSel_ = 0;          // 1 or 2 while the current cycle addresses that CIA
@@ -184,7 +199,7 @@ private:
    SidWrite *writes_ = nullptr;
    uint32_t writeCap_ = 0, writeCount_ = 0;
    bool writeOverflow_ = false;
-   uint32_t cycle_ = 0, playCalls_ = 0, skipped_ = 0;
+   uint32_t cycle_ = 0, playCalls_ = 0, skipped_ = 0, untouched_ = 0;
 
    // The loop the CPU may be in, as runFrame follows it: its top, and the state at the last
    // fetch there. dirty and ioUntil describe the iteration since.
