@@ -112,6 +112,10 @@ return), then call by call inside each. It reports how many calls match exactly
 how many differ in their writes, how many only in their offsets (with a
 histogram), how often a call inside a play call starts at another offset, and the
 play period on both sides, and prints the first ten differences with both sides.
+A tune that drives play itself (an RSID, a BASIC tune) leaves no markers: its
+writes are paired in order instead, up to the first whose address differs, and
+cut into calls as captured; each call is judged the same way, and its start from
+the first call's.
 
 Differences that are not defects: a tune that reads OSC3 with combined waveforms
 on an 8580 (the model answers 0, as a 6581 does) or ENV3 to within a

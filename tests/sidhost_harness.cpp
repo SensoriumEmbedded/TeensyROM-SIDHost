@@ -41,7 +41,8 @@ static void usage()
       "  --native      start as a real C64 does in SIDHost's capture mode: chips from reset, the prologue sets them\n"
       "  --blank       with --native or --write-cap: the prologue turns the screen off, as a capture does\n"
       "  --write-cap <file>  write the writes of -n frames, play markers included, as a capture file\n"
-      "  --compare <file>    compare a capture file with this emulation, play call by play call\n"
+      "  --compare <file>    compare a capture file with this emulation, play call by play call, or write by\n"
+      "                write for a tune with no play markers\n"
       "  --roms <dir>  an RSID runs on these ROMs: <dir>/kernal and <dir>/basic, or VICE's file names there;\n"
       "                a C64 BASIC tune runs only on them\n");
 }
@@ -133,6 +134,65 @@ static void printCall(const char *side, const CallRec *c)
    printf(c->w.size() > 12 ? " ...\n" : "\n");
 }
 
+static uint32_t bucket(uint32_t d) { return d < 2 ? 0 : d < 4 ? 1 : d < 8 ? 2 : d < 16 ? 3 : 4; }
+static uint32_t distance(uint32_t a, uint32_t b) { return a > b ? a - b : b - a; }
+
+// A tune that drives play itself (an RSID, a BASIC tune) leaves no play markers, and the
+// emulation runs on past the capture's end, so the calls cannot be paired by count. The
+// writes are paired in order instead, up to the first whose address differs, and cut into
+// calls as captured (cc). Each call is judged as compareLogs judges one, and its start from
+// the first call's start. The capture's last call is left out: its end may have cut it.
+static int compareUnmarked(const std::vector<CallRec> &cc, const std::vector<SidWrite> &cap, const std::vector<SidWrite> &emuLog)
+{
+   std::vector<SidWrite> emu;
+   for (const SidWrite &w : emuLog)
+      if (w.addr != SidMachine::DRIVER_MARKER) emu.push_back(w);
+   size_t paired = 0;
+   while (paired < cap.size() && paired < emu.size() && cap[paired].addr == emu[paired].addr) paired++;
+   printf("# no play markers in the capture: the tune drives play itself, so its writes are paired in order\n");
+   printf("# writes: captured %zu, emulated %zu, paired %zu\n", cap.size(), emu.size(), paired);
+   if (paired < cap.size() && paired < emu.size())
+      printf("! write %zu: captured %04X=%02X, emulated %04X=%02X; no write after it is compared\n", paired,
+             cap[paired].addr, cap[paired].value, emu[paired].addr, emu[paired].value);
+   else if (paired < cap.size())
+      printf("! the emulated log ends at write %zu\n", paired);
+
+   uint64_t calls = 0, exact = 0, writes = 0, offsets = 0, startsMoved = 0;
+   uint32_t hist[5] = {}, startHist[5] = {}, worstStart = 0, shown = 0;
+   for (size_t i = 0, first = 0; i + 1 < cc.size() && first + cc[i].w.size() <= paired; first += cc[i].w.size(), i++)
+   {
+      calls++;
+      CallRec e{emu[first].cycle, {}};
+      bool same = true;
+      uint32_t worst = 0;
+      for (size_t k = 0; k < cc[i].w.size(); k++)
+      {
+         const SidWrite &a = cap[first + k], &b = emu[first + k];
+         same = same && a.value == b.value;
+         const uint32_t d = distance(a.cycle - cap[first].cycle, b.cycle - e.at);
+         if (d > worst) worst = d;
+         e.w.push_back(BusWrite{(uint16_t)(b.cycle - e.at), b.addr, b.value, 0});
+      }
+      const uint32_t moved = distance(cap[first].cycle - cap[0].cycle, emu[first].cycle - emu[0].cycle);
+      if (moved) { startsMoved++; startHist[bucket(moved)]++; if (moved > worstStart) worstStart = moved; }
+      if (!same) writes++;
+      else if (worst) { offsets++; hist[bucket(worst)]++; }
+      else { exact++; continue; }
+      if (shown++ < 10)
+      {
+         printf("! call %zu: %s\n", i, same ? "offsets differ" : "writes differ");
+         printCall("cap", &cc[i]);
+         printCall("emu", &e);
+      }
+   }
+   printf("# compare: play calls 0 calls %llu exact %llu writes-differ %llu offsets-differ %llu call-count-differs 0\n",
+          (unsigned long long)calls, (unsigned long long)exact, (unsigned long long)writes, (unsigned long long)offsets);
+   printf("# offsets differ by: 1 %u, 2-3 %u, 4-7 %u, 8-15 %u, 16+ %u\n", hist[0], hist[1], hist[2], hist[3], hist[4]);
+   printf("# call starts moved from the first call's: %llu, by up to %u cycles; by 1 %u, 2-3 %u, 4-7 %u, 8-15 %u, 16+ %u\n",
+          (unsigned long long)startsMoved, worstStart, startHist[0], startHist[1], startHist[2], startHist[3], startHist[4]);
+   return 0;
+}
+
 // Play call by play call: the segments are paired in order, and inside each the calls
 // in order. A call matches when its writes have the same addresses, values and order
 // and the same offsets from the call's first; where only offsets differ, the largest
@@ -143,15 +203,14 @@ static int compareLogs(const std::vector<SidWrite> &cap, const std::vector<SidWr
    bool tooLong = false;
    std::vector<Segment> c = segmentLog(cap, maxGap, maxSpan, capMarks, tooLong);
    std::vector<Segment> e = segmentLog(emu, maxGap, maxSpan, emuMarks, tooLong);
-   // Only segments that ended in a marker on both sides: each log's last one was cut off
-   // by its end. Without markers the whole log is one segment, paired call by call.
-   const size_t n = capMarks.empty() ? std::min(c.size(), e.size()) : std::min(capMarks.size(), emuMarks.size());
-   if (capMarks.empty()) printf("# no play markers in the capture: the tune drives play itself, calls are paired in order\n");
    if (tooLong) printf("# a run of writes longer than 65,535 cycles: its offsets wrapped\n");
+   if (capMarks.empty()) return compareUnmarked(c[0].calls, cap, emu);
+   // Only segments that ended in a marker on both sides: each log's last one was cut off
+   // by its end.
+   const size_t n = std::min(capMarks.size(), emuMarks.size());
 
    uint64_t calls = 0, exact = 0, writes = 0, offsets = 0, shape = 0, startsMoved = 0;
    uint32_t hist[5] = {}, worstStart = 0, shown = 0;
-   auto bucket = [](uint32_t d) { return d < 2 ? 0 : d < 4 ? 1 : d < 8 ? 2 : d < 16 ? 3 : 4; };
    for (size_t s = 0; s < n; s++)
    {
       const std::vector<CallRec> &cc = c[s].calls, &ec = e[s].calls;
@@ -178,7 +237,7 @@ static int compareLogs(const std::vector<SidWrite> &cap, const std::vector<SidWr
          for (size_t k = 0; same && k < a.size(); k++)
          {
             same = a[k].addr == b[k].addr && a[k].value == b[k].value;
-            const uint32_t d = a[k].offset > b[k].offset ? a[k].offset - b[k].offset : b[k].offset - a[k].offset;
+            const uint32_t d = distance(a[k].offset, b[k].offset);
             if (d > worst) worst = d;
          }
          // Inside a play call (not before the first marker, where init and the first
@@ -186,8 +245,7 @@ static int compareLogs(const std::vector<SidWrite> &cap, const std::vector<SidWr
          // from the call's first keeps the tune's own spacing.
          if (s > 0 && i > 0)
          {
-            const uint32_t dc = cc[i].at - cc[0].at, de = ec[i].at - ec[0].at;
-            const uint32_t d = dc > de ? dc - de : de - dc;
+            const uint32_t d = distance(cc[i].at - cc[0].at, ec[i].at - ec[0].at);
             if (d) { startsMoved++; if (d > worstStart) worstStart = d; }
          }
          if (!same) writes++;
@@ -217,7 +275,7 @@ static int compareLogs(const std::vector<SidWrite> &cap, const std::vector<SidWr
          sumC += pc; sumE += pe;
          if (pc < minC) minC = pc;
          if (pc > maxC) maxC = pc;
-         const uint32_t d = pc > pe ? pc - pe : pe - pc;
+         const uint32_t d = distance(pc, pe);
          if (d > worst) worst = d;
       }
       printf("# play period: captured mean %.2f min %u max %u, emulated mean %.2f, largest difference %u cycles over %zu periods\n",

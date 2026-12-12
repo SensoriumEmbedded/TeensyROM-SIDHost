@@ -522,6 +522,57 @@ test('a capture compares play call by play call, and a changed value, order or o
   }
 });
 
+test('a capture with no play markers compares write by write, and a changed value, offset, start or address is reported', { skip }, () => {
+  harness();
+  // An RSID whose CIA 1 interrupt writes CIA 2's free-running timer and a count: three writes a call.
+  const sid = ciaFixture(
+    [0xA9, 0xFF, 0x8D, 0x04, 0xDD, 0x8D, 0x05, 0xDD, 0xA9, 0x11, 0x8D, 0x0E, 0xDD,
+      0xA9, 0x00, 0x8D, 0x04, 0xDC, 0xA9, 0x20, 0x8D, 0x05, 0xDC, 0xA9, 0x11, 0x8D, 0x0E, 0xDC, 0xA9, 0x81, 0x8D, 0x0D, 0xDC, 0x58],
+    (spin, top) => [0x4C, top & 0xFF, top >> 8],
+    { irq: [0x48, 0xAD, 0x04, 0xDD, 0x8D, 0x0D, 0xD4, 0xAD, 0x05, 0xDD, 0x8D, 0x0E, 0xD4,
+      0xE6, 0xFC, 0xA5, 0xFC, 0x8D, 0x0F, 0xD4, 0xAD, 0x0D, 0xDC, 0x68, 0x40] });
+  const cap = path.join(dir, 'unmarked.cap');
+  const wrote = spawnSync(harness(), [sid, '-n', '100', '--blank', '--write-cap', cap], { encoding: 'utf8' });
+  assert.equal(wrote.status, 0, wrote.stderr);
+  const bytes = fs.readFileSync(cap);
+  const records = (bytes.length - 32) / 8;
+  const rec = (i) => ({ cycle: bytes.readUInt32LE(32 + i * 8), addr: bytes.readUInt16LE(36 + i * 8), value: bytes[38 + i * 8] });
+  assert.ok(![...Array(records).keys()].some((i) => rec(i).addr === 0xDFFF), 'no play markers');
+
+  // The emulation runs two frames past the capture's end, so the logs differ in length.
+  const clean = compare(sid, cap);
+  assert.match(clean.out, /^# no play markers in the capture/m);
+  assert.ok(clean.calls >= 200, clean.out);
+  assert.equal(clean.exact, clean.calls, clean.out);
+  assert.deepEqual([clean.playCalls, clean.writes, clean.offsets, clean.shape], [0, 0, 0, 0], clean.out);
+  assert.match(clean.out, /^# call starts moved from the first call's: 0, /m);
+
+  // The tenth call's three writes, 8 and 12 cycles apart.
+  const at = [...Array(records - 2).keys()].filter((i) => rec(i).addr === 0xD40D && rec(i + 1).addr === 0xD40E)[10];
+  const edit = (name, change) => {
+    const copy = Buffer.from(bytes);
+    change(copy);
+    const file = path.join(dir, `unmarked-${name}.cap`);
+    fs.writeFileSync(file, copy);
+    return compare(sid, file);
+  };
+  const value = edit('value', (b) => { b[38 + (at + 2) * 8] ^= 0x40; });
+  assert.deepEqual([value.calls, value.writes, value.offsets], [clean.calls, 1, 0], value.out);
+  const offset = edit('offset', (b) => { b.writeUInt32LE(rec(at + 1).cycle + 1, 32 + (at + 1) * 8); });
+  assert.deepEqual([offset.calls, offset.writes, offset.offsets], [clean.calls, 0, 1], offset.out);
+  assert.match(offset.out, /^# offsets differ by: 1 1, /m);
+  assert.match(offset.out, /^! call \d+: offsets differ$/m);
+  // Every write from the tenth call on 5 cycles later: each of those calls starts later, none changes.
+  const start = edit('start', (b) => { for (let i = at; i < records; i++) b.writeUInt32LE(rec(i).cycle + 5, 32 + i * 8); });
+  assert.equal(start.exact, clean.calls, start.out);
+  const moved = /^# call starts moved from the first call's: (\d+), by up to 5 cycles; by 1 0, 2-3 0, 4-7 (\d+), /m.exec(start.out);
+  assert.ok(moved && moved[1] === moved[2] && Number(moved[1]) > clean.calls - 20 && Number(moved[1]) < clean.calls, start.out);
+  // Another address ends the pairing there: the calls after it are not compared.
+  const address = edit('address', (b) => { b.writeUInt16LE(0xD410, 36 + (at + 1) * 8); });
+  assert.match(address.out, new RegExp(`^! write ${at + 1}: captured D410=[0-9A-F]{2}, emulated D40E=`, 'm'));
+  assert.ok(address.calls < 20 && address.exact === address.calls, address.out);
+});
+
 // --trace: every SID write as [cycle, address, value].
 function traceOf(file, args) {
   const ran = spawnSync(harness(), [file, '--trace', ...args], { encoding: 'utf8' });
