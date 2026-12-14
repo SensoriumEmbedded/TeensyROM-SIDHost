@@ -281,11 +281,12 @@ FLASHMEM void SidMachine::begin(uint8_t song0)
    line_ = lineCycle_ = 0;
    rasterCmp_ = 0;
    vicIrq_ = 0;
+   denLatch_ = baLine_ = false;
    cycle_ = 0;
    synth_.reset(0, 1 << 2);   // OSC3 and ENV3 show voice 3 alone
    synth_.chip = sidChip;
    playCalls_ = 0;
-   skipped_ = untouched_ = 0;
+   skipped_ = untouched_ = held_ = 0;
    loop_ = LoopTrack{};
    lastFetch_ = 0;
    lastIdle_ = cycle_;
@@ -534,6 +535,7 @@ SID_HOT void SidMachine::ioWrite(uint16_t a, uint8_t v)
       if (vic_[reg] != v) loop_.dirty = true;
       vic_[reg] = v;
       if (reg == 0x11 || reg == 0x12) rasterCmp_ = (uint16_t)(vic_[0x12] | ((vic_[0x11] & 0x80) << 1));
+      if (reg == 0x11) vicBadline();
       return;
    }
    if (a < 0xD800)
@@ -579,13 +581,23 @@ SID_HOT void SidMachine::ioWrite(uint16_t a, uint8_t v)
 
 // ------------------------------------------------------------------ clock
 
+// A badline's character fetches. The VIC pulls BA low for cycles 12-54 of the line, and the 6510
+// stops at its first read from then on: the cycle's access is repeated until BA rises, while up to
+// three writes still go through. From cycle 15 the VIC holds the bus, so a repeated read does not
+// reach it; in cycles 12-14 it does, as a halted 6510's read does. The emulated line starts at
+// cycle 1, where the raster interrupt latches, so cycle n is lineCycle_ n - 1.
+static constexpr uint16_t BaFrom = 11, BaCycles = 43, AecFrom = 14;
+
 SID_HOT void SidMachine::tick()
 {
    pins_ = m6502_tick(&cpu_, pins_);
    const uint16_t addr = M6502_GET_ADDR(pins_);
    const bool rw = pins_ & M6502_RW;
    ciaSel_ = 0;
-   if (addr < 2)
+   // Laid out for the common cycle, off a badline, so it does not branch around the held path.
+   const bool ba = __builtin_expect(baLine_, 0) && (uint16_t)(lineCycle_ - BaFrom) < BaCycles;
+   if (ba && rw && lineCycle_ >= AecFrom) {}
+   else if (addr < 2)
    {
       // The port registers, through the 6510 model; with flatIo a read answers what
       // was last stored there, as a flat memory does ($00 reads $00, not the DDR's $2F).
@@ -600,7 +612,8 @@ SID_HOT void SidMachine::tick()
    }
    else if (rw) { M6502_SET_DATA(pins_, read(addr)); }
    else write(addr, M6502_GET_DATA(pins_));
-   const bool logRead = reads_ && rw && (addr < 2 || (addr >= 0xD000 && addr < 0xE000 && (cpuPort_ & 7) != 0 && (cpuPort_ & 4)));
+   const bool logRead = reads_ && rw && !(ba && lineCycle_ >= AecFrom) &&
+                        (addr < 2 || (addr >= 0xD000 && addr < 0xE000 && (cpuPort_ & 7) != 0 && (cpuPort_ & 4)));
 
    // The CIA addressed this cycle ticks and sees the bus; the other ticks unless it is left
    // untouched (tickCia).
@@ -628,20 +641,30 @@ SID_HOT void SidMachine::tick()
       loopReadUntil(cycle_);   // a skipped iteration would leave its reads out of the log
    }
 
-   // VIC: the raster counter and its interrupt, nothing else.
+   // VIC: the raster counter, its interrupt and the badlines.
    if (++lineCycle_ >= cyclesPerLine_)
    {
       lineCycle_ = 0;
       if (++line_ >= linesPerFrame_) line_ = 0;
       if (line_ == rasterCmp_) { vicIrq_ |= 1; loop_.dirty = true; }
+      if (line_ == 0xF8) denLatch_ = false;
+      vicBadline();
    }
 
    const bool irq = lazy_[0].irq || (vicIrq_ & vic_[0x1A] & 0x0F);
    const bool nmi = lazy_[1].irq;
    const uint64_t lines = (irq ? M6502_IRQ : 0) | (nmi ? M6502_NMI : 0);
    if (looping_ && ((pins_ ^ lines) & (M6502_IRQ | M6502_NMI))) loop_.dirty = true;
-   pins_ = (pins_ & ~(M6502_IRQ | M6502_NMI)) | lines;
+   pins_ = (pins_ & ~(M6502_IRQ | M6502_NMI | M6502_RDY)) | lines | (ba ? M6502_RDY : 0);
    cycle_++;
+}
+
+// At a line's start or a $D011 write: whether this line is a badline. The VIC looks at the screen-on
+// bit in line $30 only; a frame that had it then keeps its badlines to line $F7.
+void SidMachine::vicBadline()
+{
+   if (line_ == 0x30 && (vic_[0x11] & 0x10)) denLatch_ = true;
+   baLine_ = badlines && denLatch_ && line_ >= 0x30 && line_ < 0xF8 && (line_ & 7) == (vic_[0x11] & 7);
 }
 
 // ------------------------------------------------------------------ idle fast-forward
@@ -811,16 +834,80 @@ uint32_t SidMachine::eventSpan(uint32_t limit)
    return span;
 }
 
-// At the fetch of the driver's JMP idle: the cycles that can be skipped, a multiple of its 3.
+// The first badline window, as offsets from this cycle, that ends after offset 'after': its BA-low
+// cycles are [start, end). False if none comes while $D011 holds still, as it does in a skip: the
+// rest of this frame has the badlines its line $30 gave it, the frames after it those of $D011.
+bool SidMachine::baWindow(uint32_t after, int32_t &start, uint32_t &end) const
+{
+   const uint8_t d011 = vic_[0x11];
+   if (!badlines || !((d011 & 0x10) || denLatch_)) return false;
+   const uint32_t lines = linesPerFrame_;
+   uint32_t at = line_ + (lineCycle_ + after) / cyclesPerLine_;   // the line to look from, counted from this frame's start
+   for (uint32_t frame = at / lines, last = frame + 1; frame <= last; frame++, at = frame * lines)
+   {
+      const bool den = frame == 0 && line_ >= 0x30 ? denLatch_ : (d011 & 0x10) != 0;
+      uint32_t line = at - frame * lines < 0x30 ? 0x30 : at - frame * lines;
+      for (line += (uint32_t)((d011 & 7) - line) & 7; den && line < 0xF8; line += 8)
+      {
+         start = (int32_t)((frame * lines + line - line_) * cyclesPerLine_ + BaFrom) - (int32_t)lineCycle_;
+         end = (uint32_t)(start + (int32_t)BaCycles);
+         if ((int32_t)end > (int32_t)after) return true;
+      }
+   }
+   return false;
+}
+
+// Cycles from this one, at most limit, before the next one with BA low.
+uint32_t SidMachine::baFree(uint32_t limit) const
+{
+   int32_t start;
+   uint32_t end;
+   if (!baWindow(0, start, end) || start >= (int32_t)limit) return limit;
+   return start > 0 ? (uint32_t)start : 0;
+}
+
+// In a badline's window, from the cycle the held CPU's read stops reaching the bus: the cycles up
+// to the one where it reaches it again, which the CPU, held, spends doing nothing (see tick). The
+// RDY that holds it into that cycle stays set across the skip.
+uint32_t SidMachine::stallSpan(uint32_t limit)
+{
+   if (!baLine_ || lineCycle_ < AecFrom || lineCycle_ >= BaFrom + BaCycles || !linesQuiet()) return 0;
+   const uint32_t left = (uint32_t)(BaFrom + BaCycles - lineCycle_);
+   return eventSpan(left < limit ? left : limit);
+}
+
+// At the fetch of the driver's JMP idle: the cycles that can be skipped. JMP idle only reads, so in
+// a badline's window every cycle is a stall, and the CPU's place in the loop moves by the cycles
+// outside them. The skip ends where those are a multiple of the JMP's 3 and the cycle before is not
+// in a window, so the CPU is at the same fetch, which it does not repeat.
 uint32_t SidMachine::idleSpan(uint32_t limit)
 {
-   return linesQuiet() ? eventSpan(limit) / 3 * 3 : 0;
+   if (!linesQuiet()) return 0;
+   uint32_t t = eventSpan(limit);
+   for (int tries = 0; tries < 6 && t; tries++)
+   {
+      uint32_t stalled = 0, after = 0, end;
+      int32_t start;
+      bool inside = false;
+      while (baWindow(after, start, end) && start < (int32_t)t)
+      {
+         if (end >= t) { t = start > 0 ? (uint32_t)start : 0; inside = true; break; }
+         stalled += end - (start > 0 ? (uint32_t)start : 0);
+         after = end;
+      }
+      if (inside) continue;
+      const uint32_t off = (t - stalled) % 3;
+      if (!off) return t;
+      t -= off;
+   }
+   return 0;
 }
 
 void SidMachine::loopVisit(bool quiet)
 {
    LoopTrack &t = loop_;
    t.at = cycle_;
+   t.held = held_;
    t.a = cpu_.A; t.x = cpu_.X; t.y = cpu_.Y; t.s = cpu_.S; t.p = cpu_.P;
    t.quiet = quiet;
    t.dirty = false;
@@ -846,7 +933,8 @@ uint32_t SidMachine::loopSpan(uint16_t pc, uint16_t from, uint32_t limit)
       return 0;
    }
    if (cycle_ == t.at) return 0;   // back at the top straight after a skip: this fetch is ticked
-   const uint32_t period = cycle_ - t.at;
+   // A held cycle repeats a read, so an iteration a badline stalled did the same work as one it did not.
+   const uint32_t period = cycle_ - t.at - (held_ - t.held);
    const bool quiet = linesQuiet();
    uint32_t skip = 0;
    if (t.dirty) t.scanned = false;
@@ -867,7 +955,7 @@ uint32_t SidMachine::loopSpan(uint16_t pc, uint16_t from, uint32_t limit)
             : cpu_.X == t.x && (uint8_t)(cpu_.Y - t.y) == (t.count == 0xC8 ? 1 : 0xFF));
       if (steady || counted)
       {
-         uint32_t span = eventSpan(limit);
+         uint32_t span = baFree(eventSpan(limit));
          const int32_t io = (int32_t)(t.ioUntil - cycle_);
          if (io <= 0) span = 0;
          else if ((uint32_t)io < span) span = (uint32_t)io;
@@ -948,7 +1036,7 @@ uint32_t SidMachine::delaySpan(uint16_t pc, uint8_t count, uint32_t limit)
    // Two cycles for the count op, three for the branch taken, a fourth when its target is on
    // another page than the instruction after it.
    const uint32_t period = ((uint16_t)(pc + 3) >> 8) != (pc >> 8) ? 6 : 5;
-   const uint32_t skip = countOn(count, branchOp, eventSpan(limit) / period) * period;
+   const uint32_t skip = countOn(count, branchOp, baFree(eventSpan(limit)) / period) * period;
    if (skip) skipCycles(skip);
    return skip;
 }
@@ -976,11 +1064,19 @@ void SidMachine::skipCycles(uint32_t cycles)
    countDown(cia1_, cycles);
    countDown(cia2_, cycles);
    for (CiaLazy &z : lazy_) z.at = cycle_ + cycles;
-   const uint32_t at = lineCycle_ + cycles;
-   line_ = (uint16_t)((line_ + at / cyclesPerLine_) % linesPerFrame_);
+   const uint32_t at = lineCycle_ + cycles, crossed = at / cyclesPerLine_;
+   line_ = (uint16_t)((line_ + crossed) % linesPerFrame_);
    lineCycle_ = (uint16_t)(at % cyclesPerLine_);
    cycle_ += cycles;
    skipped_ += cycles;
+   if (crossed)
+   {
+      // The last of lines $30 and $F8 the skip started decides the latch, as ticking would have.
+      const uint32_t since30 = (line_ + linesPerFrame_ - 0x30) % linesPerFrame_, sinceF8 = (line_ + linesPerFrame_ - 0xF8) % linesPerFrame_;
+      if (sinceF8 < crossed && sinceF8 < since30) denLatch_ = false;
+      else if (since30 < crossed) denLatch_ = (vic_[0x11] & 0x10) != 0;
+      vicBadline();
+   }
 }
 
 // The lazy CIA tick. A CIA costs more to tick than the 6510, and in most cycles it only counts:
@@ -1020,7 +1116,18 @@ SID_HOT void SidMachine::runFrame()
    for (uint32_t n = cyclesPerFrame(); n;)
    {
       uint32_t skip = 0;
-      if (fastIdle && (pins_ & M6502_SYNC))
+      // One test for the common cycle, neither a fetch nor held: this runs every cycle.
+      if (!fastIdle || !(pins_ & (M6502_SYNC | M6502_RDY))) {}
+      else if (pins_ & M6502_RDY)
+      {
+         if (pins_ & M6502_RW)
+         {
+            skip = stallSpan(n);
+            if (skip) skipCycles(skip);
+            held_ += skip ? skip : 1;
+         }
+      }
+      else
       {
          const uint16_t pc = M6502_GET_ADDR(pins_);
          if (pc == idleAddr_)

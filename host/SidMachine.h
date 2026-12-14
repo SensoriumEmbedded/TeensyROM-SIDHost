@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //
 // The C64 a SID tune plays in, emulated: a cycle-stepped 6510 (m6502.h), two
-// CIAs (m6526.h), the VIC-II's raster counter and raster interrupt, the memory
-// banking, and a SID that records every register write with its cycle. The
+// CIAs (m6526.h), the VIC-II's raster counter, raster interrupt and badlines, the
+// memory banking, and a SID that records every register write with its cycle. The
 // recorded writes are what the host replays to the real SID chip by DMA, and
 // the register image is what the visualizer reads.
 //
@@ -61,8 +61,8 @@ public:
    // The same cold start as a real C64 gets it when the host hands it this RAM image
    // (SIDHost's capture mode): the CIAs and the VIC as a reset leaves them, and the
    // CPU entering through a prologue in the driver page that sets them up the way
-   // start() does in C++. blank also turns the screen off, so a real VIC takes no
-   // badlines; the emulated one has none either way. Returns the prologue's address.
+   // start() does in C++. blank also turns the screen off, so neither VIC takes
+   // badlines. Returns the prologue's address.
    uint16_t startNative(uint8_t song0, bool blank);
    static constexpr uint8_t NATIVE_START = 0x60;  // the prologue's offset in the driver page: after the driver's 82 bytes at most, 95 bytes long
    void tick();                       // one machine cycle
@@ -122,6 +122,9 @@ public:
    // tickCia). Off, both tick every cycle: the reference the harness compares with. Set it before
    // start(): a CIA already left untouched stays so until its next tick.
    bool lazyCia = true;
+   // The VIC's badlines hold the 6510 as on a C64 (see tick). Off, the CPU never waits for the
+   // VIC, as siddump's does not. Set it before start().
+   bool badlines = true;
    uint32_t idleCyclesSkipped() const { return skipped_; }  // since start(): what fastIdle saved
    // Since start(), both CIAs: what lazyCia saved, the cycles not yet caught up included.
    uint32_t ciaCyclesUntouched() const { return untouched_ + (cycle_ - lazy_[0].at) + (cycle_ - lazy_[1].at); }
@@ -157,6 +160,10 @@ private:
    void loopVisit(bool quiet);
    void loopReadUntil(uint32_t until) { if ((int32_t)(until - loop_.ioUntil) < 0) loop_.ioUntil = until; }
    void skipCycles(uint32_t cycles);
+   void vicBadline();
+   bool baWindow(uint32_t after, int32_t &start, uint32_t &end) const;
+   uint32_t baFree(uint32_t limit) const;
+   uint32_t stallSpan(uint32_t limit);
    struct CiaLazy
    {
       uint32_t at = 0;      // the CIA's state stands at this cycle: the ones before it are applied
@@ -188,6 +195,8 @@ private:
    uint8_t vic_[0x40]{};         // VIC register image; $D011 bit 7 and $D012 hold the raster compare
    uint16_t line_ = 0, lineCycle_ = 0, rasterCmp_ = 0;
    uint8_t vicIrq_ = 0;          // $D019 latch bits
+   bool denLatch_ = false;       // the screen was on in some cycle of line $30: this frame has badlines
+   bool baLine_ = false;         // this line is a badline
 
    uint8_t sid_[0x20]{};
    SidSynth synth_{};            // SID 1's oscillators and envelopes, for OSC3 and ENV3
@@ -200,12 +209,14 @@ private:
    uint32_t writeCap_ = 0, writeCount_ = 0;
    bool writeOverflow_ = false;
    uint32_t cycle_ = 0, playCalls_ = 0, skipped_ = 0, untouched_ = 0;
+   uint32_t held_ = 0;   // cycles a badline held the CPU in, counted by runFrame with fastIdle
 
    // The loop the CPU may be in, as runFrame follows it: its top, and the state at the last
    // fetch there. dirty and ioUntil describe the iteration since.
    struct LoopTrack
    {
-      uint32_t at = 0, period = 0;   // cycle of the last visit; the iteration before it
+      uint32_t at = 0, period = 0;   // cycle of the last visit; the iteration before it, held cycles left out
+      uint32_t held = 0;             // held_ at the last visit
       uint32_t ioUntil = 0;          // an I/O value the iteration read holds until this cycle
       uint16_t pc = 0xFFFF;
       uint8_t a = 0, x = 0, y = 0, s = 0, p = 0;

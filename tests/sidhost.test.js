@@ -347,8 +347,10 @@ test('a counted loop is skipped up to its last iteration, and one whose body use
     const fast = idleTrace(file, []), slow = idleTrace(file, ['--no-fast-idle']);
     assert.ok(fast.writes.length > 40, `${name}: ${fast.writes.length} writes`);
     assert.deepEqual(fast.writes, slow.writes, name);
-    assert.ok(fast.skipped >= frames * 19656, `${name}: only ${fast.skipped} cycles skipped in 50 frames`);
-    if (!frames) assert.ok(fast.skipped < 19656, `${name}: ${fast.skipped} cycles skipped in 50 frames`);
+    // Counted without badlines: a badline's stall is skipped in any loop.
+    const { skipped } = idleTrace(file, ['--no-badlines']);
+    assert.ok(skipped >= frames * 19656, `${name}: only ${skipped} cycles skipped in 50 frames`);
+    if (!frames) assert.ok(skipped < 19656, `${name}: ${skipped} cycles skipped in 50 frames`);
   }
 
   // Loops inside a play call, too short for the CPU to have left the driver's idle long enough
@@ -749,6 +751,53 @@ function ciaFixture(setup, main, { irq = [0x40], nmi = [0x40] } = {}) {
     moreCode: blocks.flatMap((b) => b(at)) });
 }
 
+test("a badline holds the CPU from its first read in cycles 12-54, the skips count it, and the screen-off bit at line $30 decides", { skip }, () => {
+  harness();
+  // A loop of 15 cycles that stores a count into $D400, so no skip covers it; nothing interrupts it.
+  const store = (d011) => ciaFixture(d011 === undefined ? [] : [0xA9, d011, 0x8D, 0x11, 0xD0],
+    (spin, top) => [0xE6, 0xFB, 0xA5, 0xFB, 0x8D, 0x00, 0xD4, 0x4C, top & 0xFF, top >> 8]);
+  const gaps = (file, args = []) => {
+    const t = traceOf(file, ['-n', '4', ...args]);
+    assert.equal(t.status, 0, t.stderr);
+    const w = t.writes.filter((x) => x[1] === 0xD400);
+    return w.slice(1).map((x, i) => ({ from: w[i][0], to: x[0], gap: x[0] - w[i][0] }));
+  };
+  // An RSID starts with $D011 = $9B: the screen on, YSCROLL 3.
+  for (const [d011, ys] of [[undefined, 3], [0x98, 0]]) {
+    const file = store(d011);
+    const g = gaps(file);
+    const long = g.filter((x) => x.gap !== 15);
+    // The stall is 43 cycles less the writes the loop still makes in cycles 12-14: INC's two, STA's one.
+    assert.ok(long.every((x) => x.gap >= 15 + 41 && x.gap <= 15 + 43), `$D011 ${d011}: ${[...new Set(long.map((x) => x.gap))]}`);
+    assert.ok(new Set(long.map((x) => x.gap)).size > 1, `$D011 ${d011}: every stall the same length`);
+    // 25 badlines a frame, lines $30-$F7 whose low bits are YSCROLL, each in one gap.
+    assert.ok(Math.abs(long.length - 4 * 25) <= 1, `$D011 ${d011}: ${long.length} long gaps in 4 frames`);
+    const lineOf = (c) => Math.floor(c / 63) % 312;
+    assert.ok(long.every((x) => [lineOf(x.from), lineOf(x.to)].some((l) => l >= 0x30 && l < 0xF8 && (l & 7) === ys)), `$D011 ${d011}: a stall off a badline`);
+    assert.deepEqual(gaps(file, ['--no-badlines']).filter((x) => x.gap !== 15), [], `$D011 ${d011}, no badlines`);
+    for (const args of [['--no-fast-idle'], ['--no-lazy-cia']]) assert.deepEqual(gaps(file, args), g, `$D011 ${d011} ${args}`);
+  }
+  // The screen off before line $30: no badlines in any frame.
+  assert.deepEqual(gaps(store(0x8B)).filter((x) => x.gap !== 15), []);
+});
+
+test('a badline stall is skipped, and the loop skip loses little to each badline', { skip }, () => {
+  harness();
+  const badlines = 50 * 25;   // idleTrace's 50 frames
+  // The store loop no other skip covers: what is skipped is the stalls, cycles 15-54 of each badline.
+  const store = ciaFixture([], (spin, top) => [0xE6, 0xFB, 0xA5, 0xFB, 0x8D, 0x00, 0xD4, 0x4C, top & 0xFF, top >> 8]);
+  const held = idleTrace(store, []);
+  assert.ok(held.skipped >= badlines * 35, `${held.skipped} cycles of stalls skipped`);
+  assert.equal(idleTrace(store, ['--no-badlines']).skipped, 0);
+  assert.deepEqual(idleTrace(store, ['--no-fast-idle']).writes, held.writes);
+  // A steady 8-cycle loop that stores to RAM: the iteration a badline stalls counts as one like the
+  // others, so the skip goes on after it; ticked are that iteration and the held cycles whose read
+  // reaches the bus.
+  const steady = ciaFixture([], (spin, top) => [0xA9, 0x00, 0x85, 0xFC, 0xF0, 0xFA]);
+  const lost = idleTrace(steady, ['--no-badlines']).skipped - idleTrace(steady, []).skipped;
+  assert.ok(lost <= badlines * 19, `${lost} more cycles ticked with badlines`);
+});
+
 test('a CIA left untouched while it only counts gives the trace of one ticked every cycle', { skip }, () => {
   harness();
   const lo = (a) => a & 0xFF, hi = (a) => a >> 8;
@@ -822,7 +871,8 @@ test('an NMI edge just before a 7-cycle instruction is taken', { skip }, () => {
     ...Array(8).fill([0xFE, 0x00, 0x20]).flat(), 0x4C, 0x5A, 0x10,
     0x48, 0xEE, 0x31, 0x10, 0xAD, 0x31, 0x10, 0x8D, 0x00, 0xD4, 0xAD, 0x0D, 0xDD, 0x68, 0x40,
   ] });
-  const got = traceOf(file, ['-n', '2']);
+  // A badline can hold the handler past the next underflow, and the NMI line then never rises.
+  const got = traceOf(file, ['-n', '2', '--no-badlines']);
   assert.equal(got.status, 0, got.stderr);
   const counts = got.writes.filter((w) => w[1] === 0xD400);
   assert.ok(counts.length > 500, `${counts.length} NMIs`);
