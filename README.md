@@ -28,6 +28,8 @@ still being built, and some tunes play wrong or not at all. Check the lists belo
   collection, and against bus captures from a real C64.
 * RSID tunes, on your machine's own KERNAL and BASIC.
 * C64 BASIC tunes, run by your machine's own BASIC.
+* Badline timing: the emulated C64 loses the cycles a real one's screen takes from its
+  CPU, so a tune that times its writes with the CPU plays as on a C64.
 * Five views, the built-in player's keys, voice muting and speed control.
 * Tested so far on a C64 Ultimate, a C64 with a Kawari (NTSC and PAL) and an NTSC C128.
 
@@ -35,8 +37,6 @@ still being built, and some tunes play wrong or not at all. Check the lists belo
 
 Roughly in the order they will come:
 
-* **Badline timing.** Today some RSID tunes timed to the raster drift a little from a
-  real C64's timing. With badlines in the emulator they play as on a C64.
 * **The silent tunes.** Today about 185 RSID tunes play nothing. They will be fixed cause
   by cause.
 * **Sample tunes.** Today the busiest, such as sample players that play through the C64's
