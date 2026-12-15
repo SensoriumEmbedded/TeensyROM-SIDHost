@@ -29,7 +29,9 @@ still being built, and some tunes play wrong or not at all. Check the lists belo
 * RSID tunes, on your machine's own KERNAL and BASIC.
 * C64 BASIC tunes, run by your machine's own BASIC.
 * Badline timing: the emulated C64 loses the cycles a real one's screen takes from its
-  CPU, so a tune that times its writes with the CPU plays as on a C64.
+  CPU, so a tune that times its writes with the CPU plays as on a C64. A tune in your
+  machine's standard, at its own speed, is kept in step with your machine's screen, so
+  the screen does not delay its writes a second time.
 * Five views, the built-in player's keys, voice muting and speed control.
 * Tested so far on a C64 Ultimate, a C64 with a Kawari (NTSC and PAL) and an NTSC C128.
 
