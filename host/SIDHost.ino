@@ -42,6 +42,7 @@ Stream *CmdChannel = &Serial;
 #include "Common/VMRegistry.h"
 #include "SidMachine.h"
 #include "SidBus.h"
+#include "SidLock.h"
 #include "SidState.h"
 #include "SidMute.h"
 #include "SidSpeed.h"
@@ -128,6 +129,10 @@ enum : uint32_t {
    DmaGuarduS      = 300,    // a transfer during playback waits for a gap this long before the next call
    DmaGuardWaitmS  = 20,     // but not longer: a tune that writes all the time leaves none
    DmaIdleWaitmS   = 100,    // a call already holding the bus is over long before this
+   LockEdgeFrames  = 4,      // the phase lock asks where a real line begins every this many frames
+   LockSlewCycles  = 65,     // and follows it by moving a frame up to a line either way; more starts it again
+   LockWaitmS      = 5,      // the first edge, before the first frame is queued
+   LockMissLimit   = 3,      // relocks in a row with no underrun or pause before them: the beams do not match
 };
 
 // The emulated machine's clock: the tune plays at its own rate on either machine.
@@ -146,6 +151,17 @@ static uint32_t FramesReleased, Underruns, Overflows;
 static uint64_t NextBaseQ16;      // ARM cycle at which the next queued frame's cycle 0 is due, 16.16
 static uint32_t EmuFrames, EmuMaxArm;
 static uint64_t EmuTotalArm;
+
+// The phase lock (SidLock.h), on while the tune's standard is the machine's and its speed its own.
+static SidLock Lock;
+static bool LockStandard;         // the tune's standard is the machine's
+static bool LockOn;               // the last frame queued was aligned, and the player runs on the machine's clock
+static uint32_t LockFramePos;     // where the emulated beam is at each frame's cycle 0, in cycles into its frame
+static uint32_t LockNominalQ16;   // the tune's clock, which the player goes back to without the lock
+static uint8_t LockSince;         // frames queued since an edge was asked for
+static uint32_t Relocks;          // frames moved further than LockSlewCycles: the first, and after an underrun or a pause
+static bool LockJumped;           // the last frame's base moved for an underrun or a pause: a relock is expected
+static uint8_t LockMisses;        // relocks in a row with no such reason
 
 static SidCanvas Canvas;
 static SidSpan *const Spans = (SidSpan *)SpansAddr;
@@ -404,17 +420,70 @@ static FLASHMEM uint64_t FramePeriodQ16()
    return ((uint64_t)Machine.cyclesPerFrame() * SidPlayer::ArmPerCycleQ16 * Speed.inverse) >> 16;
 }
 
+// The phase lock, as each frame is queued: the frame's base moves to where the real beam is at the
+// emulated beam's place, and the player runs on the machine's clock as the lock measures it.
+static FLASHMEM void LockFrame()
+{
+   const bool jumped = LockJumped;
+   LockJumped = false;
+   Lock.expire((uint32_t)(NextBaseQ16 >> 16));
+   // The standard is read again: a C64 Ultimate can switch it from its menu while a tune plays.
+   if (!LockStandard || Speed.rate != SidSpeed::Unit || Machine.ntsc() != ((TimingVidTODClks & rvtcNTSC) != 0))
+   {
+      if (LockOn) SidPlayer::setRate(LockNominalQ16);
+      LockOn = false;
+      SidPlayer::EdgeNew = false;   // an edge from before would be taken as new once the lock is back
+      return;
+   }
+   if (SidPlayer::EdgeNew)
+   {
+      Lock.edge(SidPlayer::EdgeArm, SidPlayer::EdgeLow, SidPlayer::EdgeSampleLine, SidPlayer::EdgeSampleArm);
+      SidPlayer::EdgeNew = false;
+   }
+   const bool near = Lock.near((uint32_t)(NextBaseQ16 >> 16));
+   if (near)
+   {
+      const uint32_t rate = Lock.armPerCycleQ16();
+      if (!LockOn || rate != SidPlayer::ArmPerCycleQ16) SidPlayer::setRate(rate);
+      const uint64_t aligned = Lock.align(NextBaseQ16, LockFramePos, LockSlewCycles);
+      if ((int64_t)(aligned - NextBaseQ16) <= (int64_t)LockSlewCycles * rate) LockMisses = 0;
+      else
+      {
+         Relocks++;
+         // Frames that keep moving later play the tune slowly: a frame of another length than the
+         // emulated one, such as an old NTSC VIC-II's 64-cycle lines. The lock stops for this song.
+         if (!jumped && LockOn && ++LockMisses >= LockMissLimit)
+         {
+            LockStandard = false;
+            SidPlayer::setRate(LockNominalQ16);
+            LockOn = false;
+            return;
+         }
+      }
+      NextBaseQ16 = aligned;
+      LockOn = true;
+   }
+   if (LockSince < LockEdgeFrames) LockSince++;
+   if ((LockSince >= LockEdgeFrames || !near) && !SidPlayer::EdgeWanted)
+   {
+      LockSince = 0;
+      SidPlayer::findEdge();
+   }
+}
+
 // Hands a frame to the player with the time it is due. A frame the player cannot start in time
 // means the emulator fell behind: the clock starts again from the time the player gives it, a
 // tempo glitch instead of a burst of calls played back to back.
 static FLASHMEM void QueueFrame(const SidFrame *f)
 {
+   LockFrame();
    uint32_t base = (uint32_t)(NextBaseQ16 >> 16);
    const uint32_t asked = base;
    SidPlayer::queue(f, base);
    if (base != asked)
    {
       Underruns++;
+      LockJumped = true;
       NextBaseQ16 = (uint64_t)base << 16;
    }
    NextBaseQ16 += FramePeriodQ16();
@@ -459,6 +528,15 @@ static FLASHMEM bool StartPlayback(uint8_t song0)
    memset(VisTotalArm, 0, sizeof VisTotalArm);
    SidPlayer::begin(Machine.ntsc() ? NtscClockHz : PalClockHz, sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr),
                     TimingVidTODClks & rvtcNTSC);
+   LockNominalQ16 = SidPlayer::ArmPerCycleQ16;
+   LockStandard = Machine.ntsc() == ((TimingVidTODClks & rvtcNTSC) != 0);
+   LockOn = false;
+   LockSince = LockMisses = 0;
+   Relocks = 0;
+   LockJumped = false;
+   Lock.reset(F_CPU_ACTUAL, Machine.ntsc() ? NtscClockHz : PalClockHz, Machine.cyclesPerLine(), Machine.linesPerFrame());
+   LockFramePos = Machine.rasterCycle();
+   if (LockStandard) SidPlayer::findEdge();
    Played.reset(sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr));
    Mute.reset(Played);   // after Played's chips: the first frames are muted with them
    VisScope::Model.reset(Machine.cycle());
@@ -466,6 +544,9 @@ static FLASHMEM bool StartPlayback(uint8_t song0)
    SidPlayer::scanKeys();
    const SidFrame *first = EmulateFrame(), *second = EmulateFrame();
    NextBaseQ16 = (uint64_t)(ARM_DWT_CYCCNT + StartLeadmS * (F_CPU_ACTUAL / 1000)) << 16;
+   // A hold of its own finds the first edge a line or two after it is asked for. With it in, the
+   // tune starts on the real beam; without, the first relock moves a frame that follows one playing.
+   for (const uint32_t began = millis(); LockStandard && SidPlayer::EdgeWanted && millis() - began < LockWaitmS;) {}
    QueueFrame(first);
    QueueFrame(second);
    Playing = true;
@@ -521,6 +602,9 @@ static FLASHMEM void TogglePause()
       const uint32_t moved = SidPlayer::resume(lead);
       if (SidPlayer::HaveNext) NextBaseQ16 += (uint64_t)moved << 16;
       else NextBaseQ16 = (uint64_t)(ARM_DWT_CYCCNT + lead) << 16;
+      LockJumped = true;
+      Lock.forget();
+      SidPlayer::EdgeNew = false;   // found during the pause, perhaps long enough ago to read as new
       Paused = false;
    }
    ShowSong();
@@ -591,7 +675,9 @@ static FLASHMEM void ShowPlayStats()
             (unsigned long)(EmuFrames ? (uint32_t)(EmuTotalArm / EmuFrames) / perUs : 0), (unsigned long)(EmuMaxArm / perUs),
             (unsigned long)Underruns);
    Canvas.line(15, line, 7);
-   snprintf(line, sizeof line, "Writes %lu BA wait cycles %lu", (unsigned long)SidPlayer::Writes, (unsigned long)SidPlayer::BaWaits);
+   const int n = snprintf(line, sizeof line, "Writes %lu BA %lu", (unsigned long)SidPlayer::Writes, (unsigned long)SidPlayer::BaWaits);
+   if (LockOn) snprintf(line + n, sizeof line - n, " lock %lu/%lu", (unsigned long)Relocks, (unsigned long)Lock.edges);
+   else snprintf(line + n, sizeof line - n, " no lock");
    Canvas.line(16, line, 7);
    snprintf(line, sizeof line, "Chained %lu  frames dropping writes %lu", (unsigned long)SidPlayer::Chained, (unsigned long)Overflows);
    Canvas.line(17, line, Overflows ? 10 : 7);

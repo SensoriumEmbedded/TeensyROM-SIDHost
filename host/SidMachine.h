@@ -68,6 +68,10 @@ public:
    void tick();                       // one machine cycle
    void runFrame();                   // one video frame of cycles, the driver's idle loop fast-forwarded
    uint32_t cyclesPerFrame() const { return cyclesPerLine_ * linesPerFrame_; }
+   uint16_t cyclesPerLine() const { return (uint16_t)cyclesPerLine_; }
+   uint16_t linesPerFrame() const { return (uint16_t)linesPerFrame_; }
+   // Where the beam is for the next cycle, in cycles into its frame: line 0's first cycle is VIC cycle 1.
+   uint32_t rasterCycle() const { return line_ * cyclesPerLine_ + lineCycle_; }
    bool ntsc() const { return ntsc_; }
    uint16_t driverPage() const { return driverPage_; }
    // The last start ran on the caller's ROMs. False after a boot that did not reach its wait

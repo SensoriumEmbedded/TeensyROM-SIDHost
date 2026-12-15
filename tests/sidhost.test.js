@@ -1003,6 +1003,16 @@ test('a silence plays its full length: its frames are emulated no sooner than a 
   assert.match(ran.stdout, /^PASS: pace/);
 });
 
+test('the phase lock starts each call on the real cycle the emulated beam was on, the machine\'s crystal measured', { skip }, () => {
+  const exe = path.join(dir, 'lock');
+  const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
+    path.join(import.meta.dirname, 'lock_test.cpp'), path.join(HOST_DIR, 'SidLock.cpp')], { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const ran = spawnSync(exe, { encoding: 'utf8' });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^PASS: lock/);
+});
+
 test('the spectrum puts each tone in its band at its level, through the filter and volume', { skip }, () => {
   const exe = path.join(dir, 'spectrum');
   const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,

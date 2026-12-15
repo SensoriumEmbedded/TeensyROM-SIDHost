@@ -25,7 +25,9 @@
 //
 // The keyboard is scanned the same way, so no transfer of thread mode's waits for a gap between
 // calls: thread mode asks (scanKeys), and the next hold drives CIA 1's columns and reads its rows
-// on its free cycles, taking one of its own if no call comes first.
+// on its free cycles, taking one of its own if no call comes first. Where a real line begins, for
+// the phase lock (SidLock.h), is asked for the same way (findEdge), and found in a hold of its own:
+// its reads go on until the line changes, and in a call's hold one could run into a write's cycle.
 
 #pragma once
 #include "SidCalls.h"
@@ -90,8 +92,23 @@ namespace SidPlayer
    static volatile uint32_t WinOpenArm, WinCloseArm;   // the current or next window, when RasterKnown
    static uint8_t SampleStep, SampleHi, SampleLo;      // the read of $D011, $D012, $D011 this hold
    static uint32_t SampleArm;
+   static uint16_t SampleLine;              // the line those reads placed the beam on
    static volatile uint32_t DispBytes, RasterReads;
    static volatile uint32_t DispHolds;      // holds of their own that wrote the screen
+
+   // Where a real line began, for the phase lock (SidLock.h). Thread mode asks (findEdge); the next
+   // hold of its own, once it has placed the beam, reads $D012 on its cycles until two reads a bus cycle
+   // apart differ. EdgeArm is the second one's phi2 falling, EdgeLow what it read, EdgeSampleLine and
+   // EdgeSampleArm the hold's raster read, which says which line that is. EdgeNew until thread mode
+   // takes them; nothing changes them before it asks again.
+   static volatile bool EdgeWanted, EdgeNew;
+   static volatile uint32_t EdgeArm, EdgeSampleArm;
+   static volatile uint16_t EdgeSampleLine;
+   static volatile uint8_t EdgeLow;
+   static bool EdgeChain;                   // EdgePrev is this hold's last read of $D012, and none was refused since
+   static uint8_t EdgePrev;
+   static uint32_t EdgePrevArm;
+   static uint32_t EdgeGapArm;              // a bus cycle and a half: two reads closer than this are a cycle apart
 
    // The keyboard (SidKeys.h): KeyMatrix holds the last scan once KeysWanted is false. A scan is
    // a write of $DC00 and a read of $DC01: every column at once, which ends it when no key is
@@ -154,6 +171,36 @@ namespace SidPlayer
       return RasterKnown && (int32_t)(at - WinOpenArm) >= 0 && (int32_t)(at - WinCloseArm) < 0;
    }
 
+   // One read of $D012 for the phase lock (EdgeWanted), StartCycCnt set at its phi2 falling.
+   static inline void watchEdge()
+   {
+      const uint32_t fell = StartCycCnt;   // DMAByte moves StartCycCnt on
+      uint8_t v;
+      DMA_RnW = DMA_READ;
+      DMA_StartAddr = 0xD012;
+      const bool ok = DMAByte(&v);
+      DMA_RnW = DMA_WRITE;
+      if (!ok)
+      {
+         EdgeChain = false;
+         return;
+      }
+      // 0 is left out: the VIC-II's wrap to line 0 is a case of its own, and line 256 reads 0 too.
+      if (EdgeChain && v != EdgePrev && v != 0 && fell - EdgePrevArm < EdgeGapArm)
+      {
+         EdgeArm = fell;
+         EdgeLow = v;
+         EdgeSampleArm = SampleArm;
+         EdgeSampleLine = SampleLine;
+         EdgeWanted = false;
+         EdgeNew = true;
+         return;
+      }
+      EdgeChain = true;
+      EdgePrev = v;
+      EdgePrevArm = fell;
+   }
+
    // A held bus cycle no SID write wants, StartCycCnt set at its phi2 falling: the next read
    // that places the beam, or the next screen byte if the beam is outside the text.
    static inline void freeCycle()
@@ -169,7 +216,12 @@ namespace SidPlayer
          if (SampleStep == 0) SampleHi = v;
          else if (SampleStep == 1) { SampleLo = v; SampleArm = StartCycCnt; }
          else if ((v ^ SampleHi) & 0x80) { SampleStep = 0; return; }   // line 255 became 256 between the reads
-         else { setRaster((uint16_t)((SampleHi & 0x80) << 1 | SampleLo), SampleArm); RasterReads = RasterReads + 1; }
+         else
+         {
+            SampleLine = (uint16_t)((SampleHi & 0x80) << 1 | SampleLo);
+            setRaster(SampleLine, SampleArm);
+            RasterReads = RasterReads + 1;
+         }
          SampleStep++;
          return;
       }
@@ -192,7 +244,11 @@ namespace SidPlayer
          if (KeyStep == KeyStepsDone) KeysWanted = false;
          return;
       }
-      if (!DispPending || !inWindow(StartCycCnt)) return;
+      if (!DispPending || !inWindow(StartCycCnt))
+      {
+         if (EdgeWanted && !HoldIsCall) watchEdge();
+         return;
+      }
       const SidSpan &s = DispSpans[DispIndex];
       uint8_t v = s.data[DispOffset];
       DMA_StartAddr = s.addr + DispOffset;
@@ -224,7 +280,7 @@ namespace SidPlayer
          while (GP6_Phi2(ReadGPIO6));   // phi2 falling
          StartCycCnt = ARM_DWT_CYCCNT;
          if (StartCycCnt - began >= DispHoldArm) break;
-         if (SampleStep >= 3 && KeyStep >= KeyStepsDone && (!DispPending || !inWindow(StartCycCnt))) break;
+         if (SampleStep >= 3 && KeyStep >= KeyStepsDone && !EdgeWanted && (!DispPending || !inWindow(StartCycCnt))) break;
          freeCycle();
          while (!GP6_Phi2(ReadGPIO6));
       }
@@ -244,9 +300,9 @@ namespace SidPlayer
       if (calls && (int32_t)(now - callAt) >= 0) { HoldIsCall = true; return true; }
       uint32_t wake = calls ? callAt : now + IdleWakeArm;
       // A hold of its own must end before the call's lead begins (SoloRoomArm). Without room, the
-      // keys are scanned in the call's hold.
+      // keys are scanned in the call's hold, and the line edge waits for room.
       const bool room = !calls || (int32_t)(NextDue - now) > (int32_t)SoloRoomArm;
-      if (KeysWanted && room) { HoldIsCall = false; return true; }
+      if ((KeysWanted || EdgeWanted) && room) { HoldIsCall = false; return true; }
       if (DispPending)
       {
          if (!RasterKnown || (inWindow(now) && (int32_t)(WinCloseArm - now) > (int32_t)DispHoldArm))
@@ -285,6 +341,7 @@ namespace SidPlayer
       DMA_RnW = DMA_WRITE;
       DMA_FixC64Addr = DMA_ADDR_FIXED;
       SampleStep = 0;
+      EdgeChain = false;
       KeyStep = KeysWanted ? 0 : KeyStepsDone;
       if (!HoldIsCall)
       {
@@ -372,6 +429,7 @@ namespace SidPlayer
    {
       KeysWanted = false;
       KeyStep = KeyStepsDone;
+      EdgeWanted = EdgeNew = EdgeChain = false;
       ChipBase[0] = 0xD400; ChipBase[1] = sid2; ChipBase[2] = sid3;
       LastVolume[0] = LastVolume[1] = LastVolume[2] = 0;
       ArmPerCycleQ16 = (uint32_t)(((uint64_t)F_CPU_ACTUAL << 16) / clockHz);
@@ -381,6 +439,7 @@ namespace SidPlayer
       LinesPerFrame = realNtsc ? 263 : 312;
       ArmPerLine = (uint32_t)((uint64_t)F_CPU_ACTUAL * perLine / realHz);
       BusPerArmQ32 = (uint32_t)(((uint64_t)realHz << 32) / F_CPU_ACTUAL);
+      EdgeGapArm = (uint32_t)((uint64_t)F_CPU_ACTUAL * 3 / (2 * realHz));
       ArmPerFrame = ArmPerLine * LinesPerFrame;
       DispHoldArm = (uint32_t)((uint64_t)F_CPU_ACTUAL * DispHoldCycles / realHz);
       SoloRoomArm = DispHoldArm + 3 * LeadArm;
@@ -428,6 +487,7 @@ namespace SidPlayer
       HaveNext = false;
       DispPending = false;
       KeysWanted = false;
+      EdgeWanted = false;
       Count = 0;
       fBusSnoop = nullptr;
       asm volatile("" ::: "memory");   // fBusSnoop is not volatile: keep both stores
@@ -452,6 +512,28 @@ namespace SidPlayer
    {
       KeysWanted = true;
       WakeArm = ARM_DWT_CYCCNT;
+   }
+
+   // Asks for where a real line begins (EdgeWanted); EdgeNew once it is in.
+   static FLASHMEM void findEdge()
+   {
+      EdgeNew = false;
+      EdgeWanted = true;
+      WakeArm = ARM_DWT_CYCCNT;
+   }
+
+   // The emulated cycle's length in ARM cycles, 16.16: the phase lock's measure of the real
+   // machine's, or the tune's clock again, which begin set.
+   static MASKEDRUN void setRate(uint32_t armPerCycleQ16)
+   {
+      const uint32_t lead = (uint32_t)(((uint64_t)LeadCycles * armPerCycleQ16) >> 16);
+      const uint32_t chain = (uint32_t)(((uint64_t)ChainCycles * armPerCycleQ16) >> 16);
+      __disable_irq();
+      ArmPerCycleQ16 = armPerCycleQ16;
+      LeadArm = lead;
+      ChainArm = chain;
+      if (HaveNext) aim();
+      __enable_irq();
    }
 
    // Ends a pause with the queued calls moved later, so the next one is due leadArm from now
