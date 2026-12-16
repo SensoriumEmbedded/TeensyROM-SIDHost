@@ -1017,7 +1017,9 @@ FLASHMEM void setup()
    if (ReadButton == 0) runMainTRApp();
    uint32_t magic = 0;
    EEPROM.get(VM_EEP_MAGIC_ADDR, magic);
-   if (magic != VM_EEP_MAGIC) runMainTRApp();
+   // The layout half only: a core release that changes just the settings half must not stop the
+   // host. Every field read or written here is a layout field, so no settings check is needed.
+   if (!vm_eep_layout_ok(magic)) runMainTRApp();
    char marker[5]{};
    EEPreadNBuf(VM_EEP_BOOTNAME_ADDR, (uint8_t *)marker, 4);
    if (strcmp(marker, VM_HOST_MARKER) != 0) runMainTRApp();
