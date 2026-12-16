@@ -671,7 +671,8 @@ static FLASHMEM void ShowPlayStats()
             (unsigned long)SidPlayer::FramesDone, (unsigned long)SidPlayer::Calls, (unsigned long)SidPlayer::LateCalls,
             (long)(slack == INT32_MAX ? 0 : slack / (int32_t)perCycle));
    Canvas.line(14, line, 7);
-   snprintf(line, sizeof line, "Emu uS avg %lu max %lu  underruns %lu",
+   // In uS, as the bench line on row 8 says: the unit has no room here beside a long count.
+   snprintf(line, sizeof line, "Emu avg %lu max %lu underruns %lu",
             (unsigned long)(EmuFrames ? (uint32_t)(EmuTotalArm / EmuFrames) / perUs : 0), (unsigned long)(EmuMaxArm / perUs),
             (unsigned long)Underruns);
    Canvas.line(15, line, 7);
