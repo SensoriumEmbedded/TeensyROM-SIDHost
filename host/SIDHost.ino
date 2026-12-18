@@ -661,29 +661,55 @@ static FLASHMEM void ServicePlayback()
       QueueFrame(EmulateFrame());
 }
 
+// Appends `label` and a count in at most five characters, exact up to 99,999 and then in thousands
+// or millions, so that a row of counts stays within the 40 columns however long a tune plays.
+static FLASHMEM int AddCount(char *line, size_t cap, int n, const char *label, uint32_t count, bool negative = false)
+{
+   if (n < 0 || (size_t)n >= cap) return n;
+   const uint32_t most = negative ? 9999 : 99999;   // the sign takes one of the five
+   const char *unit = "";
+   if (count > most)
+   {
+      count /= 1000;
+      unit = "k";
+      if (count > most / 10) { count /= 1000; unit = "M"; }
+   }
+   return n + snprintf(line + n, cap - n, "%s%s%lu%s", label, negative ? "-" : "", (unsigned long)count, unit);
+}
+
 static FLASHMEM void ShowPlayStats()
 {
    if (View != StatsView) return;
    char line[48];
+   const size_t cap = sizeof line;
    const uint32_t perCycle = SidPlayer::ArmPerCycleQ16 >> 16, perUs = F_CPU_ACTUAL / 1000000;
    const int32_t slack = SidPlayer::MinSlackArm;
-   snprintf(line, sizeof line, "Frames %lu calls %lu late %lu lead %ld",
-            (unsigned long)SidPlayer::FramesDone, (unsigned long)SidPlayer::Calls, (unsigned long)SidPlayer::LateCalls,
-            (long)(slack == INT32_MAX ? 0 : slack / (int32_t)perCycle));
+   const int32_t lead = slack == INT32_MAX ? 0 : slack / (int32_t)perCycle;
+   int n = AddCount(line, cap, 0, "Frames ", SidPlayer::FramesDone);
+   n = AddCount(line, cap, n, " calls ", SidPlayer::Calls);
+   AddCount(line, cap, n, " chained ", SidPlayer::Chained);
    Canvas.line(14, line, 7);
-   // In uS, as the bench line on row 8 says: the unit has no room here beside a long count.
-   snprintf(line, sizeof line, "Emu avg %lu max %lu underruns %lu",
-            (unsigned long)(EmuFrames ? (uint32_t)(EmuTotalArm / EmuFrames) / perUs : 0), (unsigned long)(EmuMaxArm / perUs),
-            (unsigned long)Underruns);
+   // In uS, as the bench line on row 8 says: the unit has no room here.
+   n = AddCount(line, cap, 0, "Emu avg ", EmuFrames ? (uint32_t)(EmuTotalArm / EmuFrames) / perUs : 0);
+   n = AddCount(line, cap, n, " max ", EmuMaxArm / perUs);
+   AddCount(line, cap, n, " underruns ", Underruns);
    Canvas.line(15, line, 7);
-   const int n = snprintf(line, sizeof line, "Writes %lu BA %lu", (unsigned long)SidPlayer::Writes, (unsigned long)SidPlayer::BaWaits);
-   if (LockOn) snprintf(line + n, sizeof line - n, " lock %lu/%lu", (unsigned long)Relocks, (unsigned long)Lock.edges);
-   else snprintf(line + n, sizeof line - n, " no lock");
+   n = AddCount(line, cap, 0, "Writes ", SidPlayer::Writes);
+   n = AddCount(line, cap, n, " BA ", SidPlayer::BaWaits);
+   if (LockOn)
+   {
+      n = AddCount(line, cap, n, " lock ", Relocks);
+      AddCount(line, cap, n, "/", Lock.edges);
+   }
+   else snprintf(line + n, cap - n, " no lock");
    Canvas.line(16, line, 7);
-   snprintf(line, sizeof line, "Chained %lu  frames dropping writes %lu", (unsigned long)SidPlayer::Chained, (unsigned long)Overflows);
+   n = AddCount(line, cap, 0, "Late ", SidPlayer::LateCalls);
+   n = AddCount(line, cap, n, " lead ", (uint32_t)(lead < 0 ? -lead : lead), lead < 0);
+   AddCount(line, cap, n, " overflows ", Overflows);
    Canvas.line(17, line, Overflows ? 10 : 7);
-   snprintf(line, sizeof line, "Screen bytes %lu holds %lu raster %lu", (unsigned long)SidPlayer::DispBytes,
-            (unsigned long)SidPlayer::DispHolds, (unsigned long)SidPlayer::RasterReads);
+   n = AddCount(line, cap, 0, "Screen ", SidPlayer::DispBytes);
+   n = AddCount(line, cap, n, " holds ", SidPlayer::DispHolds);
+   AddCount(line, cap, n, " raster ", SidPlayer::RasterReads);
    Canvas.line(18, line, 7);
    // Each picture view's visuals, on rows 11 and 13 between the bench's lines and the key's.
    for (uint8_t worst = 0; worst < 2; worst++)
