@@ -130,7 +130,7 @@ FLASHMEM void SidMachine::buildRoms()
 //   irqRaw:  PHA TXA PHA TYA PHA              ; entered from $FFFE with the KERNAL banked out
 //   irqBody: LDA $01 PHA LDA #bank(play) STA $01
 //            LDA $DC0D LDA #$01 STA $D019      ; acknowledge both interrupt sources
-//            LDA #$01 STA inPlay JSR play
+//            STA inPlay LDA #$00 JSR play
 //   after:   LDA #$00 STA inPlay LDA #bank(play) STA $01 STA $DFFF  ; the marker store counts the call
 //            PLA STA $01 PLA TAY PLA TAX PLA RTI
 //   inPlay:  one byte, the page's last
@@ -226,8 +226,10 @@ FLASHMEM void SidMachine::installDriver(uint8_t song0)
    emit({0x48, 0x8A, 0x48, 0x98, 0x48});
    const uint8_t irqBody = n;
    emit({0xA5, 0x01, 0x48, 0xA9, bankFor(playAddr_), 0x85, 0x01, 0xAD, 0x0D, 0xDC, 0xA9, 0x01, 0x8D, 0x19, 0xD0});
-   emit({0xA9, 0x01, 0x8D, lo(inPlayAddr_), hi(inPlayAddr_)});
-   if (zeroRegsAtPlay) emit({0xA9, 0x00, 0xA2, 0x00, 0xA0, 0x00});
+   // A is still 1 from the $D019 store, so it marks inPlay; play gets A = 0, as libsidplayfp's
+   // driver and siddump call it, in the bytes and cycles of the old LDA #$01 STA inPlay.
+   emit({0x8D, lo(inPlayAddr_), hi(inPlayAddr_), 0xA9, 0x00});
+   if (zeroRegsAtPlay) emit({0xA2, 0x00, 0xA0, 0x00});
    emit({0x20, lo(playAddr_), hi(playAddr_)});
    afterPlayAddr_ = (uint16_t)(base + n);
    // Play may return with I/O banked out (players that keep data under $D000 do), so

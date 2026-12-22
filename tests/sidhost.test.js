@@ -108,6 +108,15 @@ test('a CIA-speed song runs from the 60 Hz timer the format description names', 
   assert.ok(got.rows[49][0] >= 57 && got.rows[49][0] <= 59, `calls after 49 frames: ${got.rows[49][0]}`);
 });
 
+test('play is called with A = 0 and the Z flag set, as siddump and libsidplayfp call it', { skip }, () => {
+  harness();
+  // Play stores A into $D402, and the Z flag into $D403 (1 when set).
+  const file = makePsid({ playCode: [0x08, 0x8D, 0x02, 0xD4, 0x68, 0x29, 0x02, 0x4A, 0x8D, 0x03, 0xD4, 0x60] });
+  const got = run(file, ['-n', '5']);
+  assert.equal(got.status, 0);
+  got.rows.forEach((regs, i) => assert.deepEqual([regs[2], regs[3]], [0, 1], `call ${i}`));
+});
+
 test('an embedded load address is honored and the driver moves off a page the tune uses', { skip }, () => {
   harness();
   const got = run(makePsid({ load: 0x0400, loadInHeader: false }), ['-n', '3']);
