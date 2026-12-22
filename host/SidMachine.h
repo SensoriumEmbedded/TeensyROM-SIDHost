@@ -176,6 +176,8 @@ private:
    };
    void tickCia(m6526_t &c, CiaLazy &z, uint64_t cs, uint8_t pa);
    void catchUp();
+   void todCatchUp();
+   bool todAlarmArmed() const { return ((cia1_.intr.imr1 | cia2_.intr.imr1) & (1 << 2)) != 0; }
 
    SidMachineMem mem_{};
    bool ntsc_ = false;
@@ -192,6 +194,7 @@ private:
    m6502_t cpu_{};
    m6526_t cia1_{}, cia2_{};
    CiaLazy lazy_[2]{};
+   uint32_t todNext_ = 0, todFrac_ = 0;   // the next mains pulse on both CIAs' TOD pins: its cycle, and the fraction past it (1/65536)
    uint64_t pins_ = 0;
    uint8_t cpuPort_ = 0x37;
    uint8_t ciaSel_ = 0;          // 1 or 2 while the current cycle addresses that CIA

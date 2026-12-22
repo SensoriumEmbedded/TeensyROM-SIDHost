@@ -262,6 +262,14 @@ void SidMachine::ciaWrite(m6526_t &cia, uint8_t reg, uint8_t value)
 bool SidMachine::ciaSpeed(uint8_t song0) const { return sidSpeedIsCia(tune_, song0) || tune_.rsid; }
 
 // RAM, ROMs, chips at their reset state, and the CPU about to fetch the reset vector.
+// The CIAs' TOD pins take the mains frequency: 50 Hz with a PAL machine, 60 Hz with an NTSC one, as
+// VICE pairs them. A pulse is applied when something could see it: at the next tick of either CIA
+// (tickCia, todCatchUp), which comes on time while a CIA's alarm interrupt is on (eventSpan).
+static uint32_t todPeriodQ16(bool ntsc)
+{
+   return ntsc ? (uint32_t)(14318182ULL * 65536 / (14 * 60)) : (uint32_t)(17734475ULL * 65536 / (18 * 50));
+}
+
 FLASHMEM void SidMachine::begin(uint8_t song0)
 {
    memset(mem_.ram, 0, 0x10000);
@@ -297,6 +305,8 @@ FLASHMEM void SidMachine::begin(uint8_t song0)
    m6526_init(&cia1_);
    m6526_init(&cia2_);
    for (CiaLazy &z : lazy_) z = CiaLazy{};
+   todNext_ = todPeriodQ16(ntsc_) >> 16;
+   todFrac_ = todPeriodQ16(ntsc_) & 0xFFFF;
 
    m6502_desc_t desc{};
    desc.m6510_in_cb = portIn;
@@ -354,6 +364,8 @@ FLASHMEM bool SidMachine::boot(uint8_t song0)
    memcpy(mem_.ram + tune_.loadAddr, tune_.data, tune_.dataLen);
    installDriver(song0);
    catchUp();
+   todCatchUp();
+   todNext_ -= cycle_;
    cycle_ = 0;
    for (CiaLazy &z : lazy_) z.at = z.until = 0;
    mirrorWrites_ = portReads_ = 0;
@@ -825,6 +837,12 @@ uint32_t SidMachine::eventSpan(uint32_t limit)
    catchUp();
    uint32_t span = limit;
    if (!ciaSpan(cia1_, span) || !ciaSpan(cia2_, span)) return 0;
+   if (todAlarmArmed())
+   {
+      const uint32_t until = todNext_ - cycle_;
+      if ((int32_t)until <= (int32_t)IdleMargin) return 0;
+      if (until - IdleMargin < span) span = until - IdleMargin;
+   }
    if (rasterCmp_ < linesPerFrame_)
    {
       // The tick that ends a line starts the next one; the one that starts the compare line latches the interrupt.
@@ -1092,6 +1110,7 @@ static constexpr uint32_t LazyRoom = 0x10000000;   // a CIA with no timer runnin
 
 SID_HOT void SidMachine::tickCia(m6526_t &c, CiaLazy &z, uint64_t cs, uint8_t pa)
 {
+   if ((int32_t)(cycle_ - todNext_) >= 0) todCatchUp();
    const uint32_t missed = cycle_ - z.at;
    countDown(c, missed);
    untouched_ += missed;
@@ -1102,6 +1121,19 @@ SID_HOT void SidMachine::tickCia(m6526_t &c, CiaLazy &z, uint64_t cs, uint8_t pa
    z.at = cycle_ + 1;
    uint32_t room = LazyRoom;
    z.until = lazyCia && ciaSpan(c, room) ? z.at + room : z.at;
+   if ((c.intr.imr1 & (1 << 2)) && (int32_t)(z.until - todNext_) > 0) z.until = todNext_;
+}
+
+void SidMachine::todCatchUp()
+{
+   while ((int32_t)(cycle_ - todNext_) >= 0)
+   {
+      m6526_tod_pulse(&cia1_);
+      m6526_tod_pulse(&cia2_);
+      const uint32_t q = todFrac_ + todPeriodQ16(ntsc_);
+      todNext_ += q >> 16;
+      todFrac_ = q & 0xFFFF;
+   }
 }
 
 void SidMachine::catchUp()

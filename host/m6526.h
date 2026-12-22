@@ -247,6 +247,19 @@ typedef struct {
     bool ir_block;          // ...but the ICR was read in the previous cycle
 } m6526_int_t;
 
+/* Local change (SIDHost): the time-of-day clock, which the original leaves out, as VICE models
+   it. Stopped from reset at 01:00:00.0 until tenths is written; writing hours stops it again.
+   Reading hours latches what reads return until tenths is read. CRB bit 7 sends writes to the
+   alarm. The 50/60 Hz input comes from outside, through m6526_tod_pulse. */
+typedef struct {
+    uint8_t clock[4];   // tenths, seconds, minutes, hours (bit 7 PM), BCD
+    uint8_t alarm[4];
+    uint8_t latch[4];
+    bool latched;
+    bool stopped;
+    uint8_t ticks;      // input pulses since the last tenth
+} m6526_tod_t;
+
 // m6526 state
 typedef struct {
     m6526_port_t pa;
@@ -256,6 +269,7 @@ typedef struct {
     m6526_int_t intr;
     uint64_t pins;
     uint8_t sdr;        // Local change (SIDHost): the serial data register, see _m6526_write
+    m6526_tod_t tod;    // Local change (SIDHost)
 } m6526_t;
 
 // extract 8-bit data bus from 64-bit pins
@@ -279,6 +293,8 @@ void m6526_init(m6526_t* c);
 void m6526_reset(m6526_t* c);
 // tick the m6526_t instance
 uint64_t m6526_tick(m6526_t* c, uint64_t pins);
+// Local change (SIDHost): one pulse on the TOD pin
+void m6526_tod_pulse(m6526_t* c);
 
 #ifdef __cplusplus
 } // extern "C"
@@ -317,6 +333,13 @@ static void _m6526_init_interrupt(m6526_int_t* intr) {
     intr->flag = false;
 }
 
+static void _m6526_init_tod(m6526_tod_t* t) {  // Local change (SIDHost)
+    memset(t, 0, sizeof(*t));
+    t->clock[3] = 1;
+    t->latch[3] = 1;
+    t->stopped = true;
+}
+
 void m6526_init(m6526_t* c) {
     CHIPS_ASSERT(c);
     memset(c, 0, sizeof(*c));
@@ -325,6 +348,7 @@ void m6526_init(m6526_t* c) {
     _m6526_init_timer(&c->ta);
     _m6526_init_timer(&c->tb);
     _m6526_init_interrupt(&c->intr);
+    _m6526_init_tod(&c->tod);   // Local change (SIDHost)
     c->ta.latch = 0xFFFF;
     c->tb.latch = 0xFFFF;
 }
@@ -338,6 +362,7 @@ void m6526_reset(m6526_t* c) {
     _m6526_init_interrupt(&c->intr);
     c->pins = 0;
     c->sdr = 0;     // Local change (SIDHost)
+    _m6526_init_tod(&c->tod);   // Local change (SIDHost)
 }
 
 /*--- delay-pipeline macros ---*/
@@ -687,8 +712,113 @@ static uint8_t _m6526_read(m6526_t* c, uint8_t addr) {
         case M6526_REG_SDR:     // Local change (SIDHost)
             data = c->sdr;
             break;
+        case M6526_REG_TOD10TH: // Local change (SIDHost), through M6526_REG_TODHR
+        case M6526_REG_TODSEC:
+        case M6526_REG_TODMIN:
+        case M6526_REG_TODHR:
+            if (!c->tod.latched) {
+                memcpy(c->tod.latch, c->tod.clock, 4);
+            }
+            if (addr == M6526_REG_TOD10TH) {
+                c->tod.latched = false;
+            }
+            else if (addr == M6526_REG_TODHR) {
+                c->tod.latched = true;
+            }
+            data = c->tod.latch[addr - M6526_REG_TOD10TH];
+            break;
     }
     return data;
+}
+
+/* Local change (SIDHost): the time-of-day clock. A match with the alarm sets ICR bit 2 */
+static void _m6526_tod_alarm(m6526_t* c) {
+    if (0 == memcmp(c->tod.alarm, c->tod.clock, 4)) {
+        c->intr.icr |= (1<<2);
+    }
+}
+
+/* the counters as the chip carries them: each BCD digit wraps within its bits, so a digit
+   written out of range counts on without carrying */
+static void _m6526_tod_count(m6526_t* c) {
+    uint8_t* k = c->tod.clock;
+    uint8_t ts = (k[0] + 1) & 0x0F;
+    if (ts == 10) {
+        ts = 0;
+        for (int i = 1; i <= 2; i++) {
+            uint8_t lo = (k[i] + 1) & 0x0F, hi = (k[i] >> 4) & 0x07;
+            if (lo == 10) {
+                lo = 0;
+                hi = (hi + 1) & 0x07;
+            }
+            const bool carry = (hi == 6);
+            if (carry) {
+                hi = 0;
+            }
+            k[i] = (uint8_t)((hi << 4) | lo);
+            if (!carry) {
+                break;
+            }
+            if (i == 2) {
+                uint8_t pm = k[3] & 0x80, hl = k[3] & 0x0F, hh = (k[3] >> 4) & 0x01;
+                if ((hh == 1 && hl == 2) || (hh == 0 && hl == 9)) {
+                    hl = hh;
+                    hh ^= 1;
+                }
+                else {
+                    hl = (hl + 1) & 0x0F;
+                    if (hh == 1 && hl == 2) {
+                        pm ^= 0x80;
+                    }
+                }
+                k[3] = (uint8_t)(pm | (hh << 4) | hl);
+            }
+        }
+    }
+    k[0] = ts;
+    _m6526_tod_alarm(c);
+}
+
+/* five pulses a tenth with CRA bit 7 set (50 Hz), six without; the ring counter has six places */
+void m6526_tod_pulse(m6526_t* c) {
+    if (c->tod.stopped) {
+        return;
+    }
+    const uint8_t match = M6526_TA_TODIN_50HZ(c->ta.cr) ? 4 : 5;
+    if (c->tod.ticks == match) {
+        c->tod.ticks = 0;
+        _m6526_tod_count(c);
+    }
+    else if (++c->tod.ticks > 5) {
+        c->tod.ticks = 0;
+    }
+}
+
+static void _m6526_write_tod(m6526_t* c, uint8_t addr, uint8_t data) {
+    static const uint8_t mask[4] = { 0x0F, 0x7F, 0x7F, 0x9F };
+    const int i = addr - M6526_REG_TOD10TH;
+    uint8_t b = data & mask[i];
+    uint8_t* reg;
+    if (M6526_TB_ALARM_ALARM(c->tb.cr)) {
+        reg = &c->tod.alarm[i];
+    }
+    else {
+        reg = &c->tod.clock[i];
+        if (i == 3) {
+            if ((b & 0x1F) == 0x12) {
+                b ^= 0x80;  // the chip flips AM/PM when 12 is written
+            }
+            c->tod.stopped = true;
+        }
+        else if (i == 0 && c->tod.stopped) {
+            c->tod.ticks = 0;
+            c->tod.stopped = false;
+        }
+    }
+    if (*reg != b) {
+        *reg = b;
+        _m6526_tod_alarm(c);
+    }
 }
 
 /* NOTE: a latch write in the same cycle the counter is reloaded from the latch
@@ -756,6 +886,12 @@ static void _m6526_write(m6526_t* c, uint8_t addr, uint8_t data) {
            end their NMI handler by executing CIA 2's registers. */
         case M6526_REG_SDR:
             c->sdr = data;
+            break;
+        case M6526_REG_TOD10TH: // Local change (SIDHost), through M6526_REG_TODHR
+        case M6526_REG_TODSEC:
+        case M6526_REG_TODMIN:
+        case M6526_REG_TODHR:
+            _m6526_write_tod(c, addr, data);
             break;
     }
 }

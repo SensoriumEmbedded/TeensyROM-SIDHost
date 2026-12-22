@@ -868,6 +868,62 @@ test('a CIA left untouched while it only counts gives the trace of one ticked ev
   assert.equal(held, 1, `a held NMI was taken ${held} times`);
 });
 
+test('the time-of-day clock is stopped until tenths is written, and counts tenths from the mains', { skip }, () => {
+  harness();
+  // CRA bit 7 picks the divider, then the clock is written hours first (tenths, written last,
+  // starts it). The loop stores each new tenth into $D400. On a PAL machine the mains is 50 Hz.
+  const tod = (cra, start) => ciaFixture([0xA9, cra, 0x8D, 0x0E, 0xDC,
+    ...(start ? [0xA9, 0x01, 0x8D, 0x0B, 0xDC, 0xA9, 0x00, 0x8D, 0x0A, 0xDC, 0x8D, 0x09, 0xDC, 0x8D, 0x08, 0xDC] : [])],
+    (spin, top) => [0xAD, 0x08, 0xDC, 0xCD, 0x08, 0xDC, 0xF0, 0xFB, 0xAD, 0x08, 0xDC, 0x8D, 0x00, 0xD4, 0x4C, top & 0xFF, top >> 8]);
+  const gaps = (file) => {
+    const t = traceOf(file, ['-n', '60']);
+    assert.equal(t.status, 0, t.stderr);
+    const w = t.writes.filter((x) => x[1] === 0xD400);
+    return { values: w.map((x) => x[2]), gaps: w.slice(1).map((x, i) => x[0] - w[i][0]) };
+  };
+  assert.deepEqual(gaps(tod(0x80, false)).values, [], 'the clock ran without being started');
+  const period = 17734475 / 18 / 50;
+  for (const [cra, pulses] of [[0x80, 5], [0x00, 6]]) {
+    const got = gaps(tod(cra, true));
+    assert.ok(got.values.length >= 8, `CRA $${cra.toString(16)}: ${got.values.length} tenths`);
+    assert.deepEqual(got.values.slice(0, 8), [1, 2, 3, 4, 5, 6, 7, 8]);
+    for (const g of got.gaps) assert.ok(Math.abs(g - pulses * period) < 20, `CRA $${cra.toString(16)}: a tenth took ${g} cycles`);
+  }
+});
+
+test('the time-of-day clock carries into the hours, latches on an hours read, and its alarm interrupts on time', { skip }, () => {
+  harness();
+  const st = (v, reg) => [0xA9, v, 0x8D, reg, 0xDC];
+  const ld = (reg, to) => [0xAD, reg, 0xDC, 0x8D, to, 0xD4];
+  // 11:59:59.9 AM, then wait for the next tenth: 12:00:00.0 PM, read with the latch on (hours
+  // first, tenths last). Then 12 written as AM reads back as PM, and 12 PM as AM.
+  const carry = ciaFixture([...st(0x80, 0x0E), ...st(0x11, 0x0B), ...st(0x59, 0x0A), ...st(0x59, 0x09), ...st(0x09, 0x08)],
+    (spin, top) => [0xAD, 0x08, 0xDC, 0xCD, 0x08, 0xDC, 0xF0, 0xFB,
+      ...ld(0x0B, 0x00), ...ld(0x0A, 0x01), ...ld(0x09, 0x02), ...ld(0x08, 0x03),
+      ...st(0x12, 0x0B), ...ld(0x0B, 0x04), ...ld(0x08, 0x05), ...st(0x92, 0x0B), ...ld(0x0B, 0x06), ...ld(0x08, 0x07),
+      0x4C, top & 0xFF, top >> 8]);
+  const t = traceOf(carry, ['-n', '20']);
+  assert.equal(t.status, 0, t.stderr);
+  assert.deepEqual(t.writes.filter((w) => w[1] >= 0xD400 && w[1] <= 0xD407).slice(0, 8).map((w) => w[2]),
+    [0x92, 0x00, 0x00, 0x00, 0x92, 0x00, 0x12, 0x00]);
+
+  // The alarm one second after the start, CIA 1's alarm interrupt on, JMP * while it runs: the
+  // handler stores the ICR into $D400 and the tenths into $D401. Writing the alarm's hours matches
+  // the clock's reset time for a moment, as on the chip, so the ICR is read before the mask is set.
+  const alarm = ciaFixture([...st(0x80, 0x0E), ...st(0x80, 0x0F), ...st(0x01, 0x0B), ...st(0x00, 0x0A), ...st(0x01, 0x09), ...st(0x00, 0x08),
+    ...st(0x00, 0x0F), ...st(0x01, 0x0B), ...st(0x00, 0x0A), ...st(0x00, 0x09), ...st(0x00, 0x08), 0xAD, 0x0D, 0xDC, ...st(0x84, 0x0D), 0x58],
+    (spin, top) => [0x4C, top & 0xFF, top >> 8],
+    { irq: [0x48, 0xAD, 0x0D, 0xDC, 0x8D, 0x00, 0xD4, 0xAD, 0x08, 0xDC, 0x8D, 0x01, 0xD4, 0x68, 0x40] });
+  const a = idleTrace(alarm, ['-n', '100']);
+  const hits = a.writes.map((l) => l.split(' ').map((h, i) => parseInt(h, i ? 16 : 10))).filter((w) => w[1] === 0xD400);
+  assert.deepEqual(hits.map((w) => w[2]), [0x84], 'one alarm interrupt');
+  const period = 17734475 / 18 / 50;
+  assert.ok(hits[0][0] > 49 * period && hits[0][0] < 51 * period, `the alarm came at cycle ${hits[0][0]}`);
+  assert.ok(a.skipped > 50 * 19656, `only ${a.skipped} cycles skipped`);
+  assert.deepEqual(idleTrace(alarm, ['-n', '100', '--no-lazy-cia']).writes, a.writes, 'every cycle ticked');
+  assert.deepEqual(idleTrace(alarm, ['-n', '100', '--no-fast-idle']).writes, a.writes, 'no skip');
+});
+
 test('an NMI edge just before a 7-cycle instruction is taken', { skip }, () => {
   harness();
   // CIA 2's timer A raises an NMI every 62 cycles while the tune runs INC $2000,X (7 cycles) in a
