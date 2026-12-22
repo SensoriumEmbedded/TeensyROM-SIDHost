@@ -324,7 +324,16 @@ FLASHMEM void SidMachine::begin(uint8_t song0)
    {
       bootFailed_ = true;
       begin(song0);
+      return;
    }
+   // The writes go out with the first frame: each frame records into a buffer set just before it
+   // (SidFramePair::produce), so one recorded here would be lost.
+   if (volumePreset)
+   {
+      sid_[0x18] = 0x0F;
+      synth_.write(0x18, 0x0F, cycle_);
+   }
+   presetDue_ = volumePreset;
 }
 
 // A real C64 boots before a tune is loaded into it, so the KERNAL's screen clear cannot reach a
@@ -379,6 +388,14 @@ FLASHMEM bool SidMachine::boot(uint8_t song0)
    clearWrites();
    clearReads();
    return true;
+}
+
+FLASHMEM void SidMachine::presetVolumes()
+{
+   presetDue_ = false;
+   record(0xD418, 0x0F);
+   if (sid2_) record((uint16_t)(sid2_ + 0x18), 0x0F);
+   if (sid3_) record((uint16_t)(sid3_ + 0x18), 0x0F);
 }
 
 FLASHMEM void SidMachine::enter(uint16_t at)
@@ -1162,6 +1179,7 @@ void SidMachine::catchUp()
 
 SID_HOT void SidMachine::runFrame()
 {
+   if (presetDue_) presetVolumes();
    for (uint32_t n = cyclesPerFrame(); n;)
    {
       uint32_t skip = 0;

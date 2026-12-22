@@ -34,6 +34,8 @@ static void usage()
       "  --no-fast-idle  tick every cycle of the driver's idle loop (the reference for the fast-forward)\n"
       "  --no-lazy-cia   tick both CIAs every cycle (the reference for the lazy tick)\n"
       "  --no-badlines   the VIC's badlines never hold the CPU, as in siddump\n"
+      "  --no-volume-preset  each chip starts at volume 0, as a reset and siddump leave it, not 15; always so\n"
+      "                with --native, --write-cap and --compare, as in a capture\n"
       "  --calls       print each frame's bus calls, as the host replays them, and a summary\n"
       "  --call-stats  the summary only\n"
       "  --max-gap <n> cycles between two writes of one call, at most (default: the host's)\n"
@@ -289,7 +291,7 @@ int main(int argc, char **argv)
 {
    const char *path = nullptr;
    int song = -1, rows = 3000, maxFrames = -1, clock = 0;
-   bool trace = false, rowsPerFrame = false, rowsSet = false, flatIo = false, fixedReads = false, ioReads = false, zeroRegs = false, fastIdle = true, lazyCia = true, badlines = true;
+   bool trace = false, rowsPerFrame = false, rowsSet = false, flatIo = false, fixedReads = false, ioReads = false, zeroRegs = false, fastIdle = true, lazyCia = true, badlines = true, volumePreset = true;
    bool chip8580 = false;
    bool calls = false, callList = false, native = false, blank = false;
    const char *writeCapPath = nullptr, *comparePath = nullptr, *romDir = nullptr;
@@ -315,6 +317,7 @@ int main(int argc, char **argv)
       else if (a == "--no-fast-idle") fastIdle = false;
       else if (a == "--no-lazy-cia") lazyCia = false;
       else if (a == "--no-badlines") badlines = false;
+      else if (a == "--no-volume-preset") volumePreset = false;
       else if (a == "--calls") calls = callList = true;
       else if (a == "--call-stats") calls = true;
       else if (a == "--max-gap") maxGap = atol(next());
@@ -384,6 +387,7 @@ int main(int argc, char **argv)
    m.fastIdle = fastIdle;
    m.lazyCia = lazyCia;
    m.badlines = badlines;
+   m.volumePreset = volumePreset && !native && !comparePath && !writeCapPath;   // a capture's chips start from a reset
    if (ioReads) m.setReadLog(reads.data(), (uint32_t)reads.size());
    if (native) m.startNative((uint8_t)song, blank);
    else m.start((uint8_t)song);

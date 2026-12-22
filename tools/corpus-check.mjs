@@ -45,10 +45,11 @@ const jobs = Number(option('--jobs', Math.max(1, Math.min(8, os.cpus().length - 
 const explain = option('--explain', null);
 if (explain && !siddump) { console.error('--explain compares with siddump, so it needs --siddump <exe>'); process.exit(2); }
 // Extra harness options, for experiments: --harness-arg --ntsc --harness-arg --flat-io
-// siddump answers OSC3 and ENV3 reads with 3 and 0, so the emulation does too here.
+// siddump answers OSC3 and ENV3 reads with 3 and 0, and its chips start at volume 0, so the
+// emulation's do too here.
 // SIDHOST_ROMS names a directory with a C64 KERNAL and BASIC (VICE's data/C64): RSIDs then run on
 // them, as on the host. Without it they run on the pseudo-KERNAL.
-const harnessArgs = ['--fixed-reads', ...(process.env.SIDHOST_ROMS ? ['--roms', process.env.SIDHOST_ROMS] : []),
+const harnessArgs = ['--fixed-reads', '--no-volume-preset', ...(process.env.SIDHOST_ROMS ? ['--roms', process.env.SIDHOST_ROMS] : []),
   ...args.flatMap((a, i) => (a === '--harness-arg' ? [args[i + 1]] : []))];
 const compiler = process.env.CXX ?? 'c++';
 

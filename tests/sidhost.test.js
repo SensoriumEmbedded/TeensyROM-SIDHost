@@ -151,9 +151,32 @@ test('a tune\'s own IRQ handler that leaves through the KERNAL reads $DC0D there
   }
 });
 
+test('each chip starts at volume 15, as libsidplayfp resets it, and at 0, as a reset leaves it, with --no-volume-preset', { skip }, () => {
+  harness();
+  // Init only stores the song: the tune never sets the volume.
+  const quiet = makePsid({ initCode: [0x8D, 0x30, 0x10, 0x60] });
+  const got = traceOf(quiet, ['-n', '3']);
+  assert.equal(got.status, 0, got.stderr);
+  assert.deepEqual(got.writes[0], [0, 0xD418, 0x0F], 'the first write, at cycle 0');
+  assert.equal(got.writes.filter((w) => (w[1] & 0x1F) === 0x18).length, 1);
+  assert.deepEqual(traceOf(quiet, ['-n', '3', '--no-volume-preset']).writes, got.writes.slice(1));
+  assert.equal(run(quiet, ['-n', '3']).rows[2][0x18], 0x0F);
+  assert.equal(run(quiet, ['-n', '3', '--no-volume-preset']).rows[2][0x18], 0x00);
+  // A second chip gets its own, and an RSID booted on the C64 ROMs starts the same way.
+  const two = traceOf(makePsid({ initCode: [0x8D, 0x30, 0x10, 0x60], sid2: 0x42 }), ['-n', '1']);
+  assert.deepEqual(two.writes.slice(0, 2), [[0, 0xD418, 0x0F], [0, 0xD438, 0x0F]]);
+  const rsid = makePsid({ magic: 'RSID', loadInHeader: false, speed: 0, play: 0, songs: 1, initCode: [0x60] });
+  assert.deepEqual(traceOf(rsid, ['-n', '2', '--roms', makeRoms({ name: 'presetRoms' })]).writes, [[0, 0xD418, 0x0F]]);
+  // A capture starts from a reset, so --write-cap and --compare leave it out.
+  const cap = path.join(dir, 'preset.cap');
+  assert.equal(spawnSync(harness(), [quiet, '-n', '10', '--write-cap', cap], { encoding: 'utf8' }).status, 0);
+  const capped = spawnSync(harness(), [quiet, '--compare', cap], { encoding: 'utf8' }).stdout;
+  assert.match(capped, /^# compare: play calls \d+ calls (\d+) exact \1 /m, capped);
+});
+
 test('the trace lists every SID write with its cycle, in order', { skip }, () => {
   harness();
-  const ran = spawnSync(harness(), [makePsid(), '-n', '2', '--trace'], { encoding: 'utf8' });
+  const ran = spawnSync(harness(), [makePsid(), '-n', '2', '--trace', '--no-volume-preset'], { encoding: 'utf8' });
   const writes = ran.stdout.split(/\r?\n/).filter((l) => l && !l.startsWith('#')).map((l) => l.split(' '));
   assert.ok(writes.length >= 3, ran.stdout);
   assert.deepEqual(writes[0].slice(1), ['D418', '0F'], 'init writes the volume first');
@@ -399,10 +422,10 @@ test('the bus calls replay every traced write on its cycle, in order, and a long
   harness();
   for (const song of ['0', '1']) {
     const file = makePsid();
-    const trace = spawnSync(harness(), [file, '-a', song, '-n', '50', '--trace'], { encoding: 'utf8' }).stdout
+    const trace = spawnSync(harness(), [file, '-a', song, '-n', '50', '--trace', '--no-volume-preset'], { encoding: 'utf8' }).stdout
       .split(/\r?\n/).filter((l) => l && !l.startsWith('#'));
     for (const gap of ['0', '7', '8', '64']) {
-      const out = spawnSync(harness(), [file, '-a', song, '-n', '50', '--calls', '--max-gap', gap], { encoding: 'utf8' }).stdout;
+      const out = spawnSync(harness(), [file, '-a', song, '-n', '50', '--calls', '--max-gap', gap, '--no-volume-preset'], { encoding: 'utf8' }).stdout;
       assert.deepEqual(callWrites(out), trace, `song ${song} gap ${gap}`);
       // Play stores $D400 and then $D401 8 cycles later (LDA abs, STA abs): one call when the gap allows 8.
       const calls = out.split(/\r?\n/).filter((l) => l.startsWith('C ')).map((l) => l.split(' ').map(Number));
@@ -420,7 +443,7 @@ test('the bus calls replay every traced write on its cycle, in order, and a long
 test('a call ends at the frame end and at the span cap, and a full slot drops the rest of its frame', { skip }, () => {
   harness();
   const file = makePsid();
-  const lines = (args) => spawnSync(harness(), [file, ...args], { encoding: 'utf8' }).stdout.split(/\r?\n/);
+  const lines = (args) => spawnSync(harness(), [file, ...args, '--no-volume-preset'], { encoding: 'utf8' }).stdout.split(/\r?\n/);
   const parse = (out) => out.filter((l) => /^[FC] /.test(l)).map((l) => l.split(' ').map((v, i) => (i ? Number(v) : v)));
   for (const song of ['0', '1']) {
     const trace = lines(['-a', song, '-n', '50', '--trace']).filter((l) => l && !l.startsWith('#'));
@@ -459,7 +482,7 @@ test('the native start, the prologue a real C64 runs in a capture, gives the sam
   harness();
   const file = makePsid();
   for (const song of ['0', '1']) {
-    const writes = (extra) => spawnSync(harness(), [file, '-a', song, '-n', '50', '--calls', ...extra], { encoding: 'utf8' }).stdout
+    const writes = (extra) => spawnSync(harness(), [file, '-a', song, '-n', '50', '--calls', ...extra, '--no-volume-preset'], { encoding: 'utf8' }).stdout
       .split(/\r?\n/).filter((l) => l.startsWith('W '));
     const plain = writes([]);
     assert.ok(plain.length > 50, `song ${song}`);
@@ -648,7 +671,7 @@ test('an RSID runs on the C64 ROMs given, booted before the tune is written, and
     0xAD, 0x86, 0x02, 0x8D, 0x01, 0xD4, 0xAD, 0x84, 0x02, 0x8D, 0x02, 0xD4, 0xA5, 0x2B, 0x8D, 0x03, 0xD4, 0xA5, 0xB0, 0x8D, 0x04, 0xD4, 0x58, 0x60,
     0xEE, 0x31, 0x10, 0xAD, 0x31, 0x10, 0x8D, 0x00, 0xD4, 0x4C, 0x31, 0xEA,
   ] });
-  const got = traceOf(rsid, ['-n', '20', '--roms', roms]);
+  const got = traceOf(rsid, ['-n', '20', '--roms', roms, '--no-volume-preset']);
   assert.equal(got.status, 0, got.stderr);
   const booted = [[0xD401, 0x0E], [0xD402, 0xA0], [0xD403, 0x01]];
   assert.deepEqual(got.writes.slice(0, 4).map((w) => w.slice(1)), [...booted, [0xD404, 0x00]]);
@@ -658,10 +681,10 @@ test('an RSID runs on the C64 ROMs given, booted before the tune is written, and
   // IOINIT's timer period; each interrupt lands somewhere in the idle JMP's three cycles.
   const span = counts.at(-1)[0] - counts[0][0];
   assert.ok(Math.abs(span - (counts.length - 1) * 0x4026) <= 2, `${span} cycles for ${counts.length - 1} periods`);
-  assert.deepEqual(traceOf(rsid, ['-n', '20', '--roms', roms, '--no-fast-idle']).writes, got.writes);
+  assert.deepEqual(traceOf(rsid, ['-n', '20', '--roms', roms, '--no-fast-idle', '--no-volume-preset']).writes, got.writes);
 
   // A KERNAL whose BASIC cold start calls a routine of its own first boots through it.
-  const jiffy = traceOf(rsid, ['-n', '20', '--roms', makeRoms({ name: 'jiffy', jiffyColdStart: true })]);
+  const jiffy = traceOf(rsid, ['-n', '20', '--roms', makeRoms({ name: 'jiffy', jiffyColdStart: true }), '--no-volume-preset']);
   assert.equal(jiffy.status, 0, jiffy.stderr);
   assert.deepEqual(jiffy.writes.slice(0, 4).map((w) => w.slice(1)), [...booted, [0xD404, 0x72]]);
 
@@ -710,15 +733,15 @@ test("an RSID's init runs with interrupts on, on the C64 ROMs and without them; 
     0xEE, 0x31, 0x10, 0xAD, 0x31, 0x10, 0x8D, 0x00, 0xD4, 0x4C, 0x31, 0xEA,
   ] });
   for (const args of [['--roms', makeRoms()], []]) {
-    const got = traceOf(rsid, ['-n', '20', ...args]);
+    const got = traceOf(rsid, ['-n', '20', ...args, '--no-volume-preset']);
     assert.equal(got.status, 0, got.stderr);
     assert.deepEqual(got.writes[0].slice(1), [0xD405, 0x00], `${args[0] ?? 'pseudo-KERNAL'}: I clear in init`);
     const counts = got.writes.filter((w) => w[1] === 0xD400).length;
     assert.ok(counts >= 20, `${args[0] ?? 'pseudo-KERNAL'}: ${counts} interrupts`);
-    assert.deepEqual(traceOf(rsid, ['-n', '20', ...args, '--no-fast-idle']).writes, got.writes);
+    assert.deepEqual(traceOf(rsid, ['-n', '20', ...args, '--no-fast-idle', '--no-volume-preset']).writes, got.writes);
   }
   const psid = makePsid({ initCode: [0x08, 0x68, 0x29, 0x04, 0x8D, 0x05, 0xD4, 0x60] });
-  assert.deepEqual(traceOf(psid, ['-n', '2']).writes[0].slice(1), [0xD405, 0x04]);
+  assert.deepEqual(traceOf(psid, ['-n', '2', '--no-volume-preset']).writes[0].slice(1), [0xD405, 0x04]);
 });
 
 // A C64 BASIC tune: 10 PRINT 1, 20 END, both lines linked to $1234, which the load fixes.
@@ -740,7 +763,7 @@ test('a BASIC tune is loaded and RUN on the C64 ROMs given, and cannot run witho
   harness();
   const roms = makeRoms({ name: 'basicRoms' });
   const tune = makeBasicSid();
-  const got = traceOf(tune, ['-n', '20', '-a', '2', '--roms', roms]);
+  const got = traceOf(tune, ['-n', '20', '-a', '2', '--roms', roms, '--no-volume-preset']);
   assert.equal(got.status, 0, got.stderr);
   // The song in $030C, TXTTAB at the program, VARTAB past its end (ARYTAB after CLR), the lines
   // relinked, SETMSG called with 0, interrupts on.
@@ -749,14 +772,14 @@ test('a BASIC tune is loaded and RUN on the C64 ROMs given, and cannot run witho
   const counts = got.writes.filter((w) => w[1] === 0xD409);
   assert.ok(counts.length >= 20, `${counts.length} interrupts`);
   assert.deepEqual(counts.map((w) => w[2]), counts.map((_, i) => i + 1));
-  assert.deepEqual(traceOf(tune, ['-n', '20', '-a', '2', '--roms', roms, '--no-fast-idle']).writes, got.writes);
+  assert.deepEqual(traceOf(tune, ['-n', '20', '-a', '2', '--roms', roms, '--no-fast-idle', '--no-volume-preset']).writes, got.writes);
 
   const noRoms = spawnSync(harness(), [tune, '--trace', '-n', '5'], { encoding: 'utf8' });
   assert.equal(noRoms.status, 3);
   assert.match(noRoms.stdout, /^# unsupported: C64 BASIC tune without --roms/m);
 
   // A boot that never reaches its wait leaves no BASIC to run the tune: it stays silent.
-  const hung = spawnSync(harness(), [tune, '--trace', '-n', '20', '--roms', makeRoms({ name: 'basicHung', hangInCint: true })], { encoding: 'utf8' });
+  const hung = spawnSync(harness(), [tune, '--trace', '-n', '20', '--roms', makeRoms({ name: 'basicHung', hangInCint: true }), '--no-volume-preset'], { encoding: 'utf8' });
   assert.equal(hung.status, 0, hung.stderr);
   assert.match(hung.stdout, /^# the ROMs' boot timed out: a BASIC tune cannot run/m);
   assert.equal(hung.stdout.split(/\r?\n/).filter((l) => l && !l.startsWith('#')).length, 0, hung.stdout.slice(0, 400));

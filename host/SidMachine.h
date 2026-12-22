@@ -129,6 +129,10 @@ public:
    // The VIC's badlines hold the 6510 as on a C64 (see tick). Off, the CPU never waits for the
    // VIC, as siddump's does not. Set it before start().
    bool badlines = true;
+   // A song starts with each chip's volume at 15, as libsidplayfp's reset leaves it: HVSC checks its
+   // rips there, and some never set the volume. Off, the chips start at 0, as a reset and siddump
+   // leave them. Set it before start().
+   bool volumePreset = true;
    uint32_t idleCyclesSkipped() const { return skipped_; }  // since start(): what fastIdle saved
    // Since start(), both CIAs: what lazyCia saved, the cycles not yet caught up included.
    uint32_t ciaCyclesUntouched() const { return untouched_ + (cycle_ - lazy_[0].at) + (cycle_ - lazy_[1].at); }
@@ -149,6 +153,7 @@ private:
    void begin(uint8_t song0);
    bool boot(uint8_t song0);
    void enter(uint16_t at);
+   void presetVolumes();
    bool ciaSpeed(uint8_t song0) const;
    static uint8_t bankFor(uint16_t addr);
    void record(uint16_t a, uint8_t v);
@@ -203,6 +208,7 @@ private:
    uint8_t vic_[0x40]{};         // VIC register image; $D011 bit 7 and $D012 hold the raster compare
    uint16_t line_ = 0, lineCycle_ = 0, rasterCmp_ = 0;
    uint8_t vicIrq_ = 0;          // $D019 latch bits
+   bool presetDue_ = false;      // the first runFrame writes volumePreset's volumes
    bool denLatch_ = false;       // the screen was on in some cycle of line $30: this frame has badlines
    bool baLine_ = false;         // this line is a badline
 
