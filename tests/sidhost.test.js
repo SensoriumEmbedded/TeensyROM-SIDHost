@@ -699,6 +699,28 @@ test("a tune that runs its own code over the driver's page is not taken for the 
   }
 });
 
+test("an RSID's init runs with interrupts on, on the C64 ROMs and without them; a PSID's with them off", { skip }, () => {
+  harness();
+  // Init stores the interrupt flag it was entered with into $D405, sets its handler in $0314 with
+  // the flag kept, and waits in JMP * for the handler, which counts into $D400.
+  const handler = 0x1049;
+  const rsid = makePsid({ magic: 'RSID', loadInHeader: false, speed: 0, play: 0, songs: 1, initCode: [0x4C, 0x32, 0x10], moreCode: [
+    0x08, 0x68, 0x48, 0x29, 0x04, 0x8D, 0x05, 0xD4,
+    0x78, 0xA9, handler & 0xFF, 0x8D, 0x14, 0x03, 0xA9, handler >> 8, 0x8D, 0x15, 0x03, 0x28, 0x4C, 0x46, 0x10,
+    0xEE, 0x31, 0x10, 0xAD, 0x31, 0x10, 0x8D, 0x00, 0xD4, 0x4C, 0x31, 0xEA,
+  ] });
+  for (const args of [['--roms', makeRoms()], []]) {
+    const got = traceOf(rsid, ['-n', '20', ...args]);
+    assert.equal(got.status, 0, got.stderr);
+    assert.deepEqual(got.writes[0].slice(1), [0xD405, 0x00], `${args[0] ?? 'pseudo-KERNAL'}: I clear in init`);
+    const counts = got.writes.filter((w) => w[1] === 0xD400).length;
+    assert.ok(counts >= 20, `${args[0] ?? 'pseudo-KERNAL'}: ${counts} interrupts`);
+    assert.deepEqual(traceOf(rsid, ['-n', '20', ...args, '--no-fast-idle']).writes, got.writes);
+  }
+  const psid = makePsid({ initCode: [0x08, 0x68, 0x29, 0x04, 0x8D, 0x05, 0xD4, 0x60] });
+  assert.deepEqual(traceOf(psid, ['-n', '2']).writes[0].slice(1), [0xD405, 0x04]);
+});
+
 // A C64 BASIC tune: 10 PRINT 1, 20 END, both lines linked to $1234, which the load fixes.
 function makeBasicSid({ songs = 3 } = {}) {
   const header = Buffer.alloc(0x7C);

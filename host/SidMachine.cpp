@@ -124,7 +124,7 @@ FLASHMEM void SidMachine::buildRoms()
 // The driver, assembled by hand into its page:
 //
 //   entry:   SEI CLD LDX #$FF TXS LDA #$2F STA $00 LDA #bank(init) STA $01
-//            LDA #song LDX #0 LDY #0 JSR init CLI
+//            LDA #song LDX #0 LDY #0 [CLI: an RSID] JSR init CLI
 //   idle:    JMP idle
 //   nmi:     RTI
 //   irqRaw:  PHA TXA PHA TYA PHA              ; entered from $FFFE with the KERNAL banked out
@@ -143,9 +143,12 @@ FLASHMEM void SidMachine::buildRoms()
 // KERNAL's:
 //
 //   entry:   SEI CLD LDX #$FF TXS LDA #$2F STA $00 LDA #$37 STA $01
-//            LDA #song LDX #0 LDY #0 JSR init CLI
+//            LDA #song LDX #0 LDY #0 CLI JSR init CLI
 //   idle:    JMP idle
 //   nmi:     RTI
+//
+// Init runs with interrupts on, as after a SYS and as libsidplayfp calls an RSID's: some set their
+// vector in init and wait there for the first interrupt. A PSID's init keeps them off, as there.
 //
 // A BASIC tune is LOADed and RUN. The load leaves the program's end in VARTAB and its lines
 // linked (written here); RUN turns the KERNAL's messages off, clears the variables and BASIC's
@@ -200,7 +203,7 @@ FLASHMEM void SidMachine::installDriver(uint8_t song0)
          emit({0xA9, 0x00, 0x20, lo(KernalSetMsg), hi(KernalSetMsg), 0x20, lo(BasicClr), hi(BasicClr), 0x58,
                0x4C, lo(BasicNewStt), hi(BasicNewStt)});
       }
-      else emit({0xA9, song0, 0xA2, 0x00, 0xA0, 0x00, 0x20, lo(tune_.initAddr), hi(tune_.initAddr), 0x58});
+      else emit({0xA9, song0, 0xA2, 0x00, 0xA0, 0x00, 0x58, 0x20, lo(tune_.initAddr), hi(tune_.initAddr), 0x58});
       idleAddr_ = (uint16_t)(base + n);   // a BASIC tune never reaches it
       emit({0x4C, lo(idleAddr_), hi(idleAddr_)});
       const uint16_t nmi = (uint16_t)(base + n);
@@ -215,6 +218,7 @@ FLASHMEM void SidMachine::installDriver(uint8_t song0)
    }
    emit({0x78, 0xD8, 0xA2, 0xFF, 0x9A, 0xA9, 0x2F, 0x85, 0x00, 0xA9, bankFor(tune_.initAddr), 0x85, 0x01});
    emit({0xA9, song0, 0xA2, 0x00, 0xA0, 0x00});
+   if (tune_.rsid && !tune_.basic) emit({0x58});   // as on the real ROMs
    if (!tune_.basic) emit({0x20, lo(tune_.initAddr), hi(tune_.initAddr)});
    emit({0x58});
    const uint8_t idle = n;
