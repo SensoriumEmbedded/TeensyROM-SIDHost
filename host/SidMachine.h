@@ -157,6 +157,7 @@ private:
    uint32_t delaySpan(uint16_t pc, uint8_t count, uint32_t limit);
    bool countedBranch(uint16_t pc) const;
    bool codeByte(uint16_t a, uint8_t &op) const;
+   bool idleIntact() const;
    bool countedLoop(uint16_t top, uint16_t branch, uint8_t &count, uint8_t &branchOp) const;
    uint32_t countOn(uint8_t count, uint8_t branchOp, uint32_t most);
    uint32_t eventSpan(uint32_t limit);

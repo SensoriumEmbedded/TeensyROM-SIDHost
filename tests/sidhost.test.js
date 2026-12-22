@@ -680,6 +680,25 @@ test('an RSID runs on the C64 ROMs given, booted before the tune is written, and
   assert.deepEqual(traceOf(psid, ['-n', '50', '--roms', roms]).writes, traceOf(psid, ['-n', '50']).writes);
 });
 
+test("a tune that runs its own code over the driver's page is not taken for the driver's idle", { skip }, () => {
+  harness();
+  // Init fills the driver's page with NOPs and puts a loop at its end that counts into $D400 and
+  // jumps back to the page's start, so the CPU runs through the idle loop's address every lap.
+  const page = Number.parseInt(/ driver \$([0-9A-F]{2})00 /.exec(spawnSync(harness(),
+    [makePsid({ magic: 'RSID', loadInHeader: false, speed: 0, play: 0, songs: 1 }), '-n', '1'], { encoding: 'utf8' }).stdout)[1], 16);
+  const rsid = makePsid({ magic: 'RSID', loadInHeader: false, speed: 0, play: 0, songs: 1, initCode: [0x4C, 0x32, 0x10], moreCode: [
+    0x78, 0xA2, 0x00, 0xA9, 0xEA, 0x9D, 0x00, page, 0xE8, 0xD0, 0xF8,
+    0xA2, 0x0B, 0xBD, 0x4B, 0x10, 0x9D, 0xF0, page, 0xCA, 0x10, 0xF7, 0x4C, 0x00, page,
+    0xEE, 0x00, 0x20, 0xAD, 0x00, 0x20, 0x8D, 0x00, 0xD4, 0x4C, 0x00, page,
+  ] });
+  for (const args of [[], ['--roms', makeRoms()]]) {
+    const got = traceOf(rsid, ['-n', '20', ...args]);
+    assert.equal(got.status, 0, got.stderr);
+    assert.ok(got.writes.length > 500, `${args[0] ?? 'pseudo-KERNAL'}: ${got.writes.length} writes`);
+    assert.deepEqual(got.writes, traceOf(rsid, ['-n', '20', ...args, '--no-fast-idle']).writes, args[0] ?? 'pseudo-KERNAL');
+  }
+});
+
 // A C64 BASIC tune: 10 PRINT 1, 20 END, both lines linked to $1234, which the load fixes.
 function makeBasicSid({ songs = 3 } = {}) {
   const header = Buffer.alloc(0x7C);

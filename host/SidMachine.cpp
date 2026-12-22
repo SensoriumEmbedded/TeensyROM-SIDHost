@@ -1007,6 +1007,15 @@ bool SidMachine::codeByte(uint16_t a, uint8_t &op) const
    return true;
 }
 
+// A tune can copy its own code over the driver's page and run it there, so the idle address is
+// the idle loop only while it still holds the driver's JMP to itself.
+bool SidMachine::idleIntact() const
+{
+   uint8_t op, lo, hi;
+   return codeByte(idleAddr_, op) && op == 0x4C && codeByte((uint16_t)(idleAddr_ + 1), lo) && codeByte((uint16_t)(idleAddr_ + 2), hi) &&
+          (uint16_t)(lo | hi << 8) == idleAddr_;
+}
+
 // Whether the loop from top to the branch at 'branch' is a counted one (see above), and if so its
 // count op and branch.
 FLASHMEM bool SidMachine::countedLoop(uint16_t top, uint16_t branch, uint8_t &count, uint8_t &branchOp) const
@@ -1166,7 +1175,7 @@ SID_HOT void SidMachine::runFrame()
       else
       {
          const uint16_t pc = M6502_GET_ADDR(pins_);
-         if (pc == idleAddr_)
+         if (pc == idleAddr_ && idleIntact())
          {
             lastIdle_ = cycle_;
             looping_ = false;
