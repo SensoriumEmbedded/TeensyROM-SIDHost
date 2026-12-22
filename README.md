@@ -39,8 +39,8 @@ still being built, and some tunes play wrong or not at all. Check the lists belo
 
 Roughly in the order they will come:
 
-* **The silent tunes.** Today about 185 RSID tunes play nothing. They will be fixed cause
-  by cause.
+* **The last silent tunes.** Today four RSID tunes play nothing: one waits for a key, and
+  three are still to be looked into.
 * **Sample tunes.** Today the busiest, such as sample players that play through the C64's
   NMI, are more than the TeensyROM can emulate in real time: they stutter, and a short
   key tap can be missed (hold the key a moment longer). Planned: more of them in real
