@@ -790,6 +790,25 @@ test("a badline holds the CPU from its first read in cycles 12-54, the skips cou
   assert.deepEqual(gaps(store(0x8B)).filter((x) => x.gap !== 15), []);
 });
 
+test("a read held in a badline's cycles 12-14 leaves the CIA's flags for the read that completes", { skip }, () => {
+  harness();
+  // CIA 1's interrupt every 301-307 cycles, acknowledged with INC $DC0D as digi players acknowledge
+  // theirs, the screen on. Whether its read meets cycle 12 of a badline hangs on the period; with
+  // these it does within a few frames. Were the flags cleared there, the INC would read 0 and write
+  // back $01, which turns the timer's interrupt off, and the count in $D400 would stop.
+  for (let period = 301; period <= 307; period++) {
+    const latch = period - 1;
+    const file = ciaFixture([0xA9, 0x1B, 0x8D, 0x11, 0xD0, 0xA9, latch & 0xFF, 0x8D, 0x04, 0xDC, 0xA9, latch >> 8, 0x8D, 0x05, 0xDC,
+      0xA9, 0x11, 0x8D, 0x0E, 0xDC, 0xA9, 0x81, 0x8D, 0x0D, 0xDC, 0x58],
+    (spin, top) => [0x4C, top & 0xFF, top >> 8],
+    { irq: [0x48, 0xEE, 0x0D, 0xDC, 0xE6, 0xFC, 0xA5, 0xFC, 0x8D, 0x00, 0xD4, 0x68, 0x40] });
+    const t = idleTrace(file, []);
+    const counts = t.writes.filter((l) => / D400 /.test(l)).length;
+    assert.ok(counts >= 50 * 19656 / period - 4, `period ${period}: ${counts} interrupts in 50 frames`);
+    assert.deepEqual(idleTrace(file, ['--no-fast-idle', '--no-lazy-cia']).writes, t.writes, `period ${period}: no skip, every cycle ticked`);
+  }
+});
+
 test('a badline stall is skipped, and the loop skip loses little to each badline', { skip }, () => {
   harness();
   const badlines = 50 * 25;   // idleTrace's 50 frames

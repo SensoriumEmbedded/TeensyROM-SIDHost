@@ -597,9 +597,11 @@ SID_HOT void SidMachine::ioWrite(uint16_t a, uint8_t v)
 
 // A badline's character fetches. The VIC pulls BA low for cycles 12-54 of the line, and the 6510
 // stops at its first read from then on: the cycle's access is repeated until BA rises, while up to
-// three writes still go through. From cycle 15 the VIC holds the bus, so a repeated read does not
-// reach it; in cycles 12-14 it does, as a halted 6510's read does. The emulated line starts at
-// cycle 1, where the raster interrupt latches, so cycle n is lineCycle_ n - 1.
+// three writes still go through. A repeated read changes no chip, in cycles 12-14 either, where the
+// 6510 still drives the bus: screen-on captures of digi players whose NMI handler acknowledges with
+// INC $DD0D play on when that read is held there, so the CIA's flags wait for the read that
+// completes. From cycle 15 the VIC holds the bus. The emulated line starts at cycle 1, where the
+// raster interrupt latches, so cycle n is lineCycle_ n - 1.
 static constexpr uint16_t BaFrom = 11, BaCycles = 43, AecFrom = 14;
 
 SID_HOT void SidMachine::tick()
@@ -610,7 +612,7 @@ SID_HOT void SidMachine::tick()
    ciaSel_ = 0;
    // Laid out for the common cycle, off a badline, so it does not branch around the held path.
    const bool ba = __builtin_expect(baLine_, 0) && (uint16_t)(lineCycle_ - BaFrom) < BaCycles;
-   if (ba && rw && lineCycle_ >= AecFrom) {}
+   if (ba && rw) {}
    else if (addr < 2)
    {
       // The port registers, through the 6510 model; with flatIo a read answers what
@@ -626,7 +628,7 @@ SID_HOT void SidMachine::tick()
    }
    else if (rw) { M6502_SET_DATA(pins_, read(addr)); }
    else write(addr, M6502_GET_DATA(pins_));
-   const bool logRead = reads_ && rw && !(ba && lineCycle_ >= AecFrom) &&
+   const bool logRead = reads_ && rw && !ba &&
                         (addr < 2 || (addr >= 0xD000 && addr < 0xE000 && (cpuPort_ & 7) != 0 && (cpuPort_ & 4)));
 
    // The CIA addressed this cycle ticks and sees the bus; the other ticks unless it is left
