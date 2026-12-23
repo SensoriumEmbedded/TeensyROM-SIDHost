@@ -13,12 +13,13 @@ emulated machine and prints one row per play call: the row number and the 25
 SID registers as the tune last wrote them.
 
 ```
-c++ -std=gnu++17 -O2 -I host -o harness tests/sidhost_harness.cpp host/SidMachine.cpp host/SidSynth.cpp
+c++ -std=gnu++17 -O2 -I host -o harness tests/sidhost_harness.cpp host/SidMachine.cpp host/SidSynth.cpp host/SidLength.cpp
 ./harness some.sid -t 60            # 60 s of rows, start song
 ./harness some.sid -a 2 -n 500      # song 3 (0-based), 500 rows
 ./harness some.sid --rows frames    # a row per video frame instead of per play call
 ./harness some.sid --trace          # every SID write as "cycle address value"
 ./harness some.sid --io-reads       # every read of $D000-$DFFF and $00/$01, with the PC that made it
+./harness some.sid --songlengths C64Music/DOCUMENTS/Songlengths.md5   # the tune's MD5 and its HVSC lengths
 ```
 
 The first two lines are comments with the parsed header (format, load range,

@@ -3,7 +3,7 @@
 // loads a .sid, plays it, and prints the SID register image once per row so the
 // output can be checked against siddump's, or every register write with its
 // cycle. Build: c++ -std=gnu++17 -O2 -I host tests/sidhost_harness.cpp
-// host/SidMachine.cpp host/SidSynth.cpp
+// host/SidMachine.cpp host/SidSynth.cpp host/SidLength.cpp
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +14,7 @@
 #include "SidMachine.h"
 #include "SidCalls.h"
 #include "SidCapture.h"
+#include "SidLength.h"
 
 static void usage()
 {
@@ -47,7 +48,34 @@ static void usage()
       "  --compare <file>    compare a capture file with this emulation, play call by play call, or write by\n"
       "                write for a tune with no play markers\n"
       "  --roms <dir>  an RSID runs on these ROMs: <dir>/kernal and <dir>/basic, or VICE's file names there;\n"
-      "                a C64 BASIC tune runs only on them\n");
+      "                a C64 BASIC tune runs only on them\n"
+      "  --songlengths <file>  print the tune's MD5 and its songs' lengths from an HVSC Songlengths.md5, read as\n"
+      "                the host reads it, then stop\n");
+}
+
+// The tune's lengths from the database, which is read in the host's chunks.
+static int printLengths(const char *path, const std::vector<uint8_t> &file, const SidHeader &h)
+{
+   FILE *db = fopen(path, "rb");
+   if (!db) { fprintf(stderr, "cannot open %s\n", path); return 1; }
+   uint8_t md5[16];
+   SidMd5::of(file.data(), file.size(), md5);
+   printf("# md5 ");
+   for (uint8_t b : md5) printf("%02x", b);
+   printf("\n");
+   uint32_t ms[SidLengthFinder::MaxSongs];
+   SidLengthFinder finder;
+   finder.begin(md5, ms, SidLengthFinder::MaxSongs);
+   char chunk[4096];
+   bool done = false;
+   for (size_t n; !done && (n = fread(chunk, 1, sizeof chunk, db)) > 0;) done = finder.feed(chunk, n);
+   if (!done) finder.finish();
+   fclose(db);
+   if (!finder.found()) { printf("# not in the database\n"); return 0; }
+   for (uint16_t s = 0; s < h.songs; s++)
+      if (s < finder.count()) printf("# song %u: %lu ms\n", s + 1u, (unsigned long)ms[s]);
+      else printf("# song %u: no length\n", s + 1u);
+   return 0;
 }
 
 // The first of the names that opens, read whole into an 8 KB ROM.
@@ -294,7 +322,7 @@ int main(int argc, char **argv)
    bool trace = false, rowsPerFrame = false, rowsSet = false, flatIo = false, fixedReads = false, ioReads = false, zeroRegs = false, fastIdle = true, lazyCia = true, badlines = true, volumePreset = true;
    bool chip8580 = false;
    bool calls = false, callList = false, native = false, blank = false;
-   const char *writeCapPath = nullptr, *comparePath = nullptr, *romDir = nullptr;
+   const char *writeCapPath = nullptr, *comparePath = nullptr, *romDir = nullptr, *lengthsPath = nullptr;
    long maxGap = -1, maxSpanArg = -1;
    int slotCalls = 1024, slotWrites = 1 << 15;
    for (int i = 1; i < argc; i++)
@@ -329,6 +357,7 @@ int main(int argc, char **argv)
       else if (a == "--write-cap") writeCapPath = next();
       else if (a == "--compare") comparePath = next();
       else if (a == "--roms") romDir = next();
+      else if (a == "--songlengths") lengthsPath = next();
       else if (a[0] == '-') { usage(); return 2; }
       else path = argv[i];
    }
@@ -357,6 +386,7 @@ int main(int argc, char **argv)
 
    SidHeader h;
    if (!sidParse(file.data(), (uint32_t)file.size(), h)) { printf("# unsupported: header rejected\n"); return 3; }
+   if (lengthsPath) return printLengths(lengthsPath, file, h);
    if (h.basic && !romDir) { printf("# unsupported: C64 BASIC tune without --roms\n"); return 3; }
    if (song < 0) song = h.startSong - 1;
    if (song >= h.songs) { printf("# no such song\n"); return 2; }

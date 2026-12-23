@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 
 import { commandExists } from '../tools/lib/commands.mjs';
 
@@ -28,7 +29,8 @@ function harness() {
   if (harnessPath) return harnessPath;
   harnessPath = path.join(dir, 'harness');
   const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', harnessPath,
-    HARNESS_SOURCE, path.join(HOST_DIR, 'SidMachine.cpp'), path.join(HOST_DIR, 'SidSynth.cpp')], { encoding: 'utf8' });
+    HARNESS_SOURCE, path.join(HOST_DIR, 'SidMachine.cpp'), path.join(HOST_DIR, 'SidSynth.cpp'), path.join(HOST_DIR, 'SidLength.cpp')],
+    { encoding: 'utf8' });
   assert.equal(built.status, 0, built.stderr);
   return harnessPath;
 }
@@ -1180,4 +1182,33 @@ test('the SID model matches a cycle-by-cycle reference', { skip }, () => {
   const ran = spawnSync(exe, { encoding: 'utf8' });
   assert.equal(ran.status, 0, ran.stderr);
   assert.match(ran.stdout, /^PASS: SID synth/);
+});
+
+test('song lengths: the MD5 and a tune\'s line in HVSC\'s database', { skip }, () => {
+  const exe = path.join(dir, 'length');
+  const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
+    path.join(import.meta.dirname, 'length_test.cpp'), path.join(HOST_DIR, 'SidLength.cpp')], { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const ran = spawnSync(exe, { encoding: 'utf8' });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^PASS: song lengths/);
+});
+
+test('the harness finds a tune\'s lengths by the MD5 of its whole file', { skip }, () => {
+  const tune = makePsid({ songs: 3 });
+  const bytes = fs.readFileSync(tune);
+  const md5 = crypto.createHash('md5').update(bytes).digest('hex');
+  // The tune's line comes after 10 KB of others, so the reads cut lines as the host's do.
+  const others = Array.from({ length: 200 }, (_, i) => `; /x${i}.sid\r\n${i.toString(16).padStart(32, '0')}=9:59\r\n`).join('');
+  const db = path.join(dir, 'Songlengths.md5');
+  fs.writeFileSync(db, `[Database]\r\n${others}; /tune.sid\r\n${md5}=0:05.5 1:02\r\n`);
+  const found = spawnSync(harness(), [tune, '--songlengths', db], { encoding: 'utf8' });
+  assert.equal(found.status, 0, found.stderr);
+  assert.match(found.stdout, new RegExp(`^# md5 ${md5}\\r?$`, 'm'));
+  assert.match(found.stdout, /^# song 1: 5500 ms\r?\n# song 2: 62000 ms\r?\n# song 3: no length\r?$/m);
+  // One byte changed is another tune.
+  bytes[bytes.length - 1] ^= 1;
+  const changed = path.join(dir, 'changed.sid');
+  fs.writeFileSync(changed, bytes);
+  assert.match(spawnSync(harness(), [changed, '--songlengths', db], { encoding: 'utf8' }).stdout, /^# not in the database\r?$/m);
 });

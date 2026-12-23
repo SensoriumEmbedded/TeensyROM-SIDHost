@@ -46,6 +46,7 @@ Stream *CmdChannel = &Serial;
 #include "SidState.h"
 #include "SidMute.h"
 #include "SidSpeed.h"
+#include "SidLength.h"
 #include "VisLights.h"
 #include "VisRoll.h"
 #include "VisScope.h"
@@ -95,7 +96,9 @@ enum : uint32_t {
    PlotAddr     = SpansAddr + SpansMax * sizeof(SidSpan),
    SpectrumAddr = (PlotAddr + 3 * SidPlot::Bytes + 31) & ~31u,
    SpectrumBytes = (3 * SidSpectrum::Size + SidSpectrum::Size / 2 + 1) * sizeof(float),
-   WritesAddr   = (SpectrumAddr + SpectrumBytes + 31) & ~31u,
+   // The songs' lengths, found once a launch: below CaptureAddr too.
+   LengthsAddr  = (SpectrumAddr + SpectrumBytes + 31) & ~31u,
+   WritesAddr   = LengthsAddr + SidLengthFinder::MaxSongs * sizeof(uint32_t),
    WritesMax    = 4096,                     // one frame's writes, before they are cut into calls
    SlotCallsMax  = 1024,                    // per frame slot; the HVSC corpus peaks at 258 calls and 419 writes a frame
    SlotWritesMax = WritesMax,
@@ -104,6 +107,10 @@ enum : uint32_t {
    Ram2End      = SlotWritesAddr + 2 * SlotWritesMax * sizeof(BusWrite),
 };
 static_assert((uint32_t)Ram2End <= (uint32_t)VM_FAIL_BASE, "emulator buffers overlap the fail record");
+
+// The database is read through the writes' buffer, which nothing uses before a tune plays.
+enum : uint32_t { LengthChunkAddr = WritesAddr, LengthChunk = 16384 };
+static_assert(LengthChunk <= WritesMax * sizeof(SidWrite), "the database's chunks fit the writes' buffer");
 
 // A capture's log takes everything above the .sid file: playback is stopped while it runs.
 enum : uint32_t { CaptureAddr = WritesAddr, CaptureMax = ((uint32_t)VM_FAIL_BASE - CaptureAddr) / sizeof(SidCapRecord) };
@@ -143,6 +150,8 @@ static SidHeader Tune;
 static bool TuneLoaded;
 static char Status[41];           // why there is no tune, when there is none
 static char TunePath[sizeof(VmLaunchRecord::content)];
+static uint32_t *const SongLengths = (uint32_t *)LengthsAddr;   // in milliseconds, for songs 1-SongLengthCount
+static uint16_t SongLengthCount;
 
 static SidFramePair Frames;
 static bool Playing, Paused;
@@ -192,7 +201,7 @@ struct SidVisual
    void (*frame)(const SidState &, SidCanvas &);    // after each frame the player finishes
 };
 enum : uint8_t { LightsView, RollView, ScopeView, SpectrumView, StatsView, ViewCount };   // F1, F3, F5, F7, F8
-enum : uint8_t { ViewFirstRow = 8, ViewLastRow = 18, ViewBarRow = 24, MuteDigitsCol = 28, SpeedRow = 20 };   // the help row's 123
+enum : uint8_t { ViewFirstRow = 8, ViewLastRow = 18, ViewBarRow = 24, MuteDigitsCol = 28, SpeedRow = 20, TimedRow = 22 };   // the help row's 123
 static SidState Played;
 static SidMute Mute;   // silences Played.muted's voices on the chip
 static SidSpeed Speed;   // the playback speed, as the menu's SID player sets it; normal at each launch
@@ -315,6 +324,40 @@ static FLASHMEM void ShowCanvas()
 
 // ------------------------------------------------------------- the tune
 
+// HVSC's DOCUMENTS/Songlengths.md5 in the first folder up from the tune's that has one, so HVSC
+// may sit anywhere on the card; else /sidhost/Songlengths.md5.
+static FLASHMEM bool OpenSongLengths(FsFile &f)
+{
+   char path[sizeof TunePath + 32];
+   strcpy(path, TunePath);
+   for (char *slash = strrchr(path, '/'); slash; slash = strrchr(path, '/'))
+   {
+      strcpy(slash + 1, "DOCUMENTS/Songlengths.md5");
+      f = SD.sdfs.open(path, O_RDONLY);
+      if (f) return true;
+      *slash = 0;
+   }
+   f = SD.sdfs.open("/sidhost/Songlengths.md5", O_RDONLY);
+   return (bool)f;
+}
+
+static FLASHMEM void FindSongLengths(const uint8_t *file, uint32_t size)
+{
+   SongLengthCount = 0;
+   FsFile f;
+   if (!OpenSongLengths(f)) return;
+   uint8_t md5[16];
+   SidMd5::of(file, size, md5);
+   SidLengthFinder finder;
+   finder.begin(md5, SongLengths, SidLengthFinder::MaxSongs);
+   char *const chunk = (char *)LengthChunkAddr;
+   bool done = false;
+   for (int n; !done && (n = f.read(chunk, LengthChunk)) > 0;) done = finder.feed(chunk, (size_t)n);
+   if (!done) finder.finish();
+   f.close();
+   SongLengthCount = finder.count();
+}
+
 static FLASHMEM void LoadTune()
 {
    VmLaunchRecord launch{};
@@ -334,6 +377,7 @@ static FLASHMEM void LoadTune()
    f.close();
    if (!read) { strcpy(Status, "File too large or unreadable"); return; }
    if (!sidParse(file, size, Tune)) { strcpy(Status, "Header rejected"); return; }
+   FindSongLengths(file, size);
    TuneLoaded = true;
    CurrentSong = (uint8_t)(Tune.startSong - 1);
 }
@@ -505,10 +549,13 @@ static FLASHMEM const SidFrame *EmulateFrame()
 
 static FLASHMEM void ShowSong()
 {
-   char line[41];
-   snprintf(line, sizeof line, "Song %u of %u, %s timed%s", CurrentSong + 1, Tune.songs,
-            sidSpeedIsCia(Tune, CurrentSong) ? "CIA" : "raster", Paused ? "  - paused" : "");
+   char line[41], length[12] = "";
+   if (CurrentSong < SongLengthCount) sidLengthText(SongLengths[CurrentSong], length);
+   snprintf(line, sizeof line, "Song %u of %u  %s%s", CurrentSong + 1, Tune.songs, length, Paused ? "  paused" : "");
    Canvas.line(19, line, Paused ? 10 : 1);
+   const char *timed = sidSpeedIsCia(Tune, CurrentSong) ? "CIA timed" : "raster timed";
+   Canvas.line(TimedRow, "", 15);
+   Canvas.text((uint8_t)(SidCanvas::Cols - strlen(timed)), TimedRow, timed, 15);
 }
 
 static FLASHMEM bool StartPlayback(uint8_t song0)
