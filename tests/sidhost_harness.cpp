@@ -3,7 +3,7 @@
 // loads a .sid, plays it, and prints the SID register image once per row so the
 // output can be checked against siddump's, or every register write with its
 // cycle. Build: c++ -std=gnu++17 -O2 -I host tests/sidhost_harness.cpp
-// host/SidMachine.cpp host/SidSynth.cpp host/SidLength.cpp
+// host/SidMachine.cpp host/SidSynth.cpp host/SidLength.cpp host/SidSilence.cpp host/SidSongEnd.cpp
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -15,6 +15,8 @@
 #include "SidCalls.h"
 #include "SidCapture.h"
 #include "SidLength.h"
+#include "SidSilence.h"
+#include "SidSongEnd.h"
 
 static void usage()
 {
@@ -50,14 +52,18 @@ static void usage()
       "  --roms <dir>  an RSID runs on these ROMs: <dir>/kernal and <dir>/basic, or VICE's file names there;\n"
       "                a C64 BASIC tune runs only on them\n"
       "  --songlengths <file>  print the tune's MD5 and its songs' lengths from an HVSC Songlengths.md5, read as\n"
-      "                the host reads it, then stop\n");
+      "                the host reads it, then stop (with --silence, go on)\n"
+      "  --silence     play -n frames and print where the song is heard and audible, and its silences of a second\n"
+      "                or more, by frame, as the host judges them; and where the host would end it, at the length\n"
+      "                --songlengths found or the default\n"
+      "  --length <ms> the song's length for --silence, in place of --songlengths\n");
 }
 
-// The tune's lengths from the database, which is read in the host's chunks.
-static int printLengths(const char *path, const std::vector<uint8_t> &file, const SidHeader &h)
+// The tune's lengths from the database, which is read in the host's chunks, and song's in lengthMs.
+static bool printLengths(const char *path, const std::vector<uint8_t> &file, const SidHeader &h, uint16_t song, uint32_t &lengthMs)
 {
    FILE *db = fopen(path, "rb");
-   if (!db) { fprintf(stderr, "cannot open %s\n", path); return 1; }
+   if (!db) { fprintf(stderr, "cannot open %s\n", path); return false; }
    uint8_t md5[16];
    SidMd5::of(file.data(), file.size(), md5);
    printf("# md5 ");
@@ -71,12 +77,36 @@ static int printLengths(const char *path, const std::vector<uint8_t> &file, cons
    for (size_t n; !done && (n = fread(chunk, 1, sizeof chunk, db)) > 0;) done = finder.feed(chunk, n);
    if (!done) finder.finish();
    fclose(db);
-   if (!finder.found()) { printf("# not in the database\n"); return 0; }
+   lengthMs = song < finder.count() ? ms[song] : 0;
+   if (!finder.found()) { printf("# not in the database\n"); return true; }
    for (uint16_t s = 0; s < h.songs; s++)
       if (s < finder.count()) printf("# song %u: %lu ms\n", s + 1u, (unsigned long)ms[s]);
       else printf("# song %u: no length\n", s + 1u);
-   return 0;
+   return true;
 }
+
+// Where a song sounds, frame by frame: the first and last frame, and each silence of minLen frames
+// or more as start:frames, an "e" on one still open at the end.
+struct Spans
+{
+   long first = -1, last = -1, quietFrom = -1;
+   std::string list;
+   void frame(long i, bool sound, long minLen)
+   {
+      if (sound)
+      {
+         if (first < 0) first = i;
+         if (quietFrom >= 0 && i - quietFrom >= minLen) list += std::to_string(quietFrom) + ":" + std::to_string(i - quietFrom) + ",";
+         quietFrom = -1;
+         last = i;
+      }
+      else if (first >= 0 && quietFrom < 0) quietFrom = i;
+   }
+   void end(long n, long minLen)
+   {
+      if (quietFrom >= 0 && n - quietFrom >= minLen) list += std::to_string(quietFrom) + ":" + std::to_string(n - quietFrom) + "e,";
+   }
+};
 
 // The first of the names that opens, read whole into an 8 KB ROM.
 static bool readRom(const std::string &dir, std::initializer_list<const char *> names, std::vector<uint8_t> &rom)
@@ -321,9 +351,9 @@ int main(int argc, char **argv)
    int song = -1, rows = 3000, maxFrames = -1, clock = 0;
    bool trace = false, rowsPerFrame = false, rowsSet = false, flatIo = false, fixedReads = false, ioReads = false, zeroRegs = false, fastIdle = true, lazyCia = true, badlines = true, volumePreset = true;
    bool chip8580 = false;
-   bool calls = false, callList = false, native = false, blank = false;
+   bool calls = false, callList = false, native = false, blank = false, silence = false;
    const char *writeCapPath = nullptr, *comparePath = nullptr, *romDir = nullptr, *lengthsPath = nullptr;
-   long maxGap = -1, maxSpanArg = -1;
+   long maxGap = -1, maxSpanArg = -1, lengthArg = 0;
    int slotCalls = 1024, slotWrites = 1 << 15;
    for (int i = 1; i < argc; i++)
    {
@@ -358,6 +388,8 @@ int main(int argc, char **argv)
       else if (a == "--compare") comparePath = next();
       else if (a == "--roms") romDir = next();
       else if (a == "--songlengths") lengthsPath = next();
+      else if (a == "--silence") silence = true;
+      else if (a == "--length") lengthArg = atol(next());
       else if (a[0] == '-') { usage(); return 2; }
       else path = argv[i];
    }
@@ -386,9 +418,14 @@ int main(int argc, char **argv)
 
    SidHeader h;
    if (!sidParse(file.data(), (uint32_t)file.size(), h)) { printf("# unsupported: header rejected\n"); return 3; }
-   if (lengthsPath) return printLengths(lengthsPath, file, h);
-   if (h.basic && !romDir) { printf("# unsupported: C64 BASIC tune without --roms\n"); return 3; }
    if (song < 0) song = h.startSong - 1;
+   uint32_t lengthMs = (uint32_t)lengthArg;   // the song's, 0 for none
+   if (lengthsPath)
+   {
+      if (!printLengths(lengthsPath, file, h, (uint16_t)song, lengthMs)) return 1;
+      if (!silence) return 0;
+   }
+   if (h.basic && !romDir) { printf("# unsupported: C64 BASIC tune without --roms\n"); return 3; }
    if (song >= h.songs) { printf("# no such song\n"); return 2; }
    const bool ntsc = clock ? clock == 2 : h.clock == 2;
 
@@ -464,6 +501,37 @@ int main(int argc, char **argv)
           m.driverPage() << 8, rowsPerFrame ? "frames" : "calls");
    printf("# name \"%s\" author \"%s\" released \"%s\"\n", h.name, h.author, h.released);
    if (romDir && h.rsid && !m.realRoms()) printf(h.basic ? "# the ROMs' boot timed out: a BASIC tune cannot run\n" : "# the ROMs' boot timed out: the tune runs on the pseudo-KERNAL\n");
+
+   if (silence)
+   {
+      const uint32_t clockHz = ntsc ? 1022727 : 985248;
+      const long second = (long)((double)clockHz / m.cyclesPerFrame());
+      SidSilence detect;
+      detect.reset(m.cycle(), sidExtraAddr(h.sid2Addr), sidExtraAddr(h.sid3Addr));
+      SidSongEnd off, again;
+      off.start(lengthMs, m.cyclesPerFrame(), clockHz);
+      again.start(lengthMs, m.cyclesPerFrame(), clockHz);
+      Spans heard, audible;
+      long endAt = -1, restartAt = -1;
+      for (long i = 0; i < rows; i++)
+      {
+         m.clearWrites();
+         m.runFrame();
+         for (uint32_t k = 0; k < m.writeCount(); k++) detect.write(writes[k].addr, writes[k].value, writes[k].cycle);
+         const uint8_t flags = detect.endFrame(m.cycle());
+         heard.frame(i, flags & SidSilence::Heard, second);
+         audible.frame(i, flags & SidSilence::Audible, second);
+         if (endAt < 0 && off.frame(flags, SidSongEnd::Off, true) != SidSongEnd::Play) endAt = i + 1;
+         if (restartAt < 0 && again.frame(flags, SidSongEnd::Song, true) == SidSongEnd::Restart) restartAt = i + 1;
+      }
+      heard.end(rows, second);
+      audible.end(rows, second);
+      printf("# heard: first %ld last %ld silences %s\n", heard.first, heard.last, heard.list.c_str());
+      printf("# audible: first %ld last %ld silences %s\n", audible.first, audible.last, audible.list.c_str());
+      printf("# length %lu ms%s: ends after frame %ld; in Song mode, starts again after frame %ld\n", (unsigned long)off.lengthMs(),
+             off.timed() ? "" : " (default)", endAt, restartAt);
+      return 0;
+   }
 
    if (calls)
    {

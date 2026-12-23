@@ -47,6 +47,8 @@ Stream *CmdChannel = &Serial;
 #include "SidMute.h"
 #include "SidSpeed.h"
 #include "SidLength.h"
+#include "SidSilence.h"
+#include "SidSongEnd.h"
 #include "VisLights.h"
 #include "VisRoll.h"
 #include "VisScope.h"
@@ -152,6 +154,7 @@ static char Status[41];           // why there is no tune, when there is none
 static char TunePath[sizeof(VmLaunchRecord::content)];
 static uint32_t *const SongLengths = (uint32_t *)LengthsAddr;   // in milliseconds, for songs 1-SongLengthCount
 static uint16_t SongLengthCount;
+static const char *LengthsNote;   // why songs get SidSongEnd's default length, for the screen
 
 static SidFramePair Frames;
 static bool Playing, Paused;
@@ -205,6 +208,13 @@ enum : uint8_t { ViewFirstRow = 8, ViewLastRow = 18, ViewBarRow = 24, MuteDigits
 static SidState Played;
 static SidMute Mute;   // silences Played.muted's voices on the chip
 static SidSpeed Speed;   // the playback speed, as the menu's SID player sets it; normal at each launch
+static SidSilence Silence;   // whether the song sounds, from the frames as they play
+static SidSongEnd SongEnd;   // and when it ends
+static SidSongEnd::Mode Repeat = SidSongEnd::Off;   // the R key's; Off at each launch
+// An end is taken in loop(), not in ServicePlayback, which also runs inside a transfer's wait.
+static SidSongEnd::Action PendingEnd = SidSongEnd::Play;
+static bool SongEnded;           // Off stopped after the last song; + and - start one again
+static uint32_t ShownClockS;     // the clock's second on the screen
 static SidSynth::Chip SidChip = SidSynth::Mos6581;   // the real chip, found once at launch
 static bool SidChipFound;                            // the test ran: SidChip is its answer
 static uint8_t View = LightsView;
@@ -344,6 +354,7 @@ static FLASHMEM bool OpenSongLengths(FsFile &f)
 static FLASHMEM void FindSongLengths(const uint8_t *file, uint32_t size)
 {
    SongLengthCount = 0;
+   LengthsNote = "No Songlengths.md5: 3:00 a song";
    FsFile f;
    if (!OpenSongLengths(f)) return;
    uint8_t md5[16];
@@ -356,6 +367,7 @@ static FLASHMEM void FindSongLengths(const uint8_t *file, uint32_t size)
    if (!done) finder.finish();
    f.close();
    SongLengthCount = finder.count();
+   LengthsNote = finder.found() ? nullptr : "Not in Songlengths.md5: 3:00 a song";
 }
 
 static FLASHMEM void LoadTune()
@@ -547,14 +559,22 @@ static FLASHMEM const SidFrame *EmulateFrame()
    return f;
 }
 
+// The song, its clock and length (a default length in grey), and below, the repeat mode.
 static FLASHMEM void ShowSong()
 {
-   char line[41], length[12] = "";
-   if (CurrentSong < SongLengthCount) sidLengthText(SongLengths[CurrentSong], length);
-   snprintf(line, sizeof line, "Song %u of %u  %s%s", CurrentSong + 1, Tune.songs, length, Paused ? "  paused" : "");
-   Canvas.line(19, line, Paused ? 10 : 1);
+   char line[41], clock[12], length[12];
+   const uint32_t ms = SongEnd.clockMs();
+   ShownClockS = ms / 1000;
+   sidLengthText(ms, clock);
+   sidLengthText(SongEnd.lengthMs(), length);
+   const int at = snprintf(line, sizeof line, "Song %u of %u  %s / ", CurrentSong + 1, Tune.songs, clock);
+   snprintf(line + at, sizeof line - at, "%s%s", length, Paused ? "  paused" : SongEnded ? "  ended" : "");
+   const bool stopped = Paused || SongEnded;
+   Canvas.line(19, line, stopped ? 10 : 1);
+   if (!stopped && !SongEnd.timed() && at < SidCanvas::Cols) Canvas.text((uint8_t)at, 19, length, 12);
+   static const char *const RepeatText[] = {"Repeat off  (R)", "Repeat song (R)", "Repeat all  (R)"};
    const char *timed = sidSpeedIsCia(Tune, CurrentSong) ? "CIA timed" : "raster timed";
-   Canvas.line(TimedRow, "", 15);
+   Canvas.line(TimedRow, RepeatText[Repeat], 15);
    Canvas.text((uint8_t)(SidCanvas::Cols - strlen(timed)), TimedRow, timed, 15);
 }
 
@@ -563,9 +583,13 @@ static FLASHMEM bool StartPlayback(uint8_t song0)
    CurrentSong = song0;
    Paused = false;
    Machine.init(EmuMem(), Tune.clock == 2);
+   SongEnd.start(song0 < SongLengthCount ? SongLengths[song0] : 0, Machine.cyclesPerFrame(), Machine.ntsc() ? NtscClockHz : PalClockHz);
+   PendingEnd = SidSongEnd::Play;
+   SongEnded = false;
    if (!Machine.load(Tune)) return false;
    Machine.recordMarker = true;   // where each play call returns: the speed retimes by them
    Machine.start(song0);
+   Silence.reset(Machine.cycle(), sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr));
    Frames.init(EmptySlot(0), EmptySlot(1), (SidWrite *)WritesAddr, WritesMax);
    Frames.marker = SidMachine::DRIVER_MARKER;   // and they stay off the bus
    FramesReleased = Underruns = Overflows = 0;
@@ -612,10 +636,31 @@ static FLASHMEM void StopPlayback()
 
 static FLASHMEM void ChangeSong(int step)
 {
-   if (!TuneLoaded || Tune.songs < 2) return;
+   if (!TuneLoaded || (Tune.songs < 2 && !SongEnded)) return;
    StopPlayback();
    if (!StartPlayback((uint8_t)((CurrentSong + Tune.songs + step) % Tune.songs))) Canvas.line(21, "No free page for the driver", 10);
    ShowSong();
+}
+
+// A song's end, as SidSongEnd decided it after a frame played: the next song, this one again, or
+// after the last, nothing more.
+static FLASHMEM void EndSong()
+{
+   const SidSongEnd::Action action = PendingEnd;
+   PendingEnd = SidSongEnd::Play;
+   if (!Playing) return;
+   StopPlayback();
+   if (action == SidSongEnd::Stop) SongEnded = true;
+   else if (!StartPlayback(action == SidSongEnd::Restart ? CurrentSong : (uint8_t)((CurrentSong + 1) % Tune.songs)))
+      Canvas.line(21, "No free page for the driver", 10);
+   ShowSong();
+}
+
+// R: off, the song again and again, or every song from the first after the last.
+static FLASHMEM void ChangeRepeat()
+{
+   Repeat = (SidSongEnd::Mode)((Repeat + 1) % 3);
+   if (TuneLoaded) ShowSong();
 }
 
 // Each chip the tune writes gets its last volume register back, or with mute that register's
@@ -680,10 +725,11 @@ static FLASHMEM void ServicePlayback()
          for (uint16_t i = call.first; i < call.first + call.count && i < f.writeCount - f.hostWrites; i++)
          {
             const BusWrite &w = f.writes[i];
+            const uint32_t at = f.startCycle + call.frameAt + w.offset;
             Played.write(w.addr, w.played);
+            Silence.write(w.addr, w.played, at);
             const int8_t reg = Played.sid1Reg(w.addr);
             if (reg < 0) continue;
-            const uint32_t at = f.startCycle + call.frameAt + w.offset;
             if (sampled) VisSpectrum::Spectrum.sampleTo(model, at);
             model.write((uint8_t)reg, w.played, at);
             VisSpectrum::Spectrum.write((uint8_t)reg, w.played);
@@ -692,11 +738,14 @@ static FLASHMEM void ServicePlayback()
       const uint32_t end = f.startCycle + Machine.cyclesPerFrame();
       if (sampled) VisSpectrum::Spectrum.sampleTo(model, end);
       model.run(end);
+      const SidSongEnd::Action action = SongEnd.frame(Silence.endFrame(end), Repeat, CurrentSong + 1 == Tune.songs);
+      if (PendingEnd == SidSongEnd::Play) PendingEnd = action;
       Frames.release();
       played = true;
    }
    if (played)
    {
+      if (SongEnd.clockMs() / 1000 != ShownClockS) ShowSong();
       const uint8_t view = View;
       DrawView();
       const uint32_t spent = ARM_DWT_CYCCNT - began;
@@ -1129,6 +1178,7 @@ static FLASHMEM void HandleKey(uint8_t code)
       case 0x11: ChangeSpeed(SidSpeed::DecMajor); break;   // CRSR down
       case 'L': ChangeSpeed(SidSpeed::ToggleLog); break;
       case 'D': ChangeSpeed(SidSpeed::Default); break;
+      case 'R': ChangeRepeat(); break;
       case '1': case '2': case '3': ToggleMute((uint8_t)(code - '1')); break;
    }
 }
@@ -1153,6 +1203,7 @@ FLASHMEM void loop()
    }
 
    if (Playing) ServicePlayback();
+   if (PendingEnd != SidSongEnd::Play) EndSong();
    const uint32_t now = millis();
    if (Playing && now - LastStatsmS >= StatsmS) { LastStatsmS = now; ShowPlayStats(); }
    if (StubReady && now - LastShowmS >= ShowmS) { LastShowmS = now; ShowCanvas(); }
@@ -1193,6 +1244,7 @@ FLASHMEM void loop()
          }
       }
       if (!CaptureNote[0] && RomsNote) Canvas.line(21, RomsNote, 10);
+      else if (!CaptureNote[0] && Playing && LengthsNote) Canvas.line(21, LengthsNote, 15);
       return;
    }
 

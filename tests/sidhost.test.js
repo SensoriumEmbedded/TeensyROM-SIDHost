@@ -29,8 +29,8 @@ function harness() {
   if (harnessPath) return harnessPath;
   harnessPath = path.join(dir, 'harness');
   const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', harnessPath,
-    HARNESS_SOURCE, path.join(HOST_DIR, 'SidMachine.cpp'), path.join(HOST_DIR, 'SidSynth.cpp'), path.join(HOST_DIR, 'SidLength.cpp')],
-    { encoding: 'utf8' });
+    HARNESS_SOURCE, path.join(HOST_DIR, 'SidMachine.cpp'), path.join(HOST_DIR, 'SidSynth.cpp'), path.join(HOST_DIR, 'SidLength.cpp'),
+    path.join(HOST_DIR, 'SidSilence.cpp'), path.join(HOST_DIR, 'SidSongEnd.cpp')], { encoding: 'utf8' });
   assert.equal(built.status, 0, built.stderr);
   return harnessPath;
 }
@@ -1211,4 +1211,61 @@ test('the harness finds a tune\'s lengths by the MD5 of its whole file', { skip 
   const changed = path.join(dir, 'changed.sid');
   fs.writeFileSync(changed, bytes);
   assert.match(spawnSync(harness(), [changed, '--songlengths', db], { encoding: 'utf8' }).stdout, /^# not in the database\r?$/m);
+});
+
+test('silence: heard and audible frames from a tune\'s writes', { skip }, () => {
+  const exe = path.join(dir, 'silence');
+  const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
+    path.join(import.meta.dirname, 'silence_test.cpp'), path.join(HOST_DIR, 'SidSilence.cpp'), path.join(HOST_DIR, 'SidSynth.cpp')],
+    { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const ran = spawnSync(exe, { encoding: 'utf8' });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^PASS: silence/);
+});
+
+test('song ends: the length from the first sound, silence, the repeat modes', { skip }, () => {
+  const exe = path.join(dir, 'songend');
+  const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
+    path.join(import.meta.dirname, 'songend_test.cpp'), path.join(HOST_DIR, 'SidSongEnd.cpp')], { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const ran = spawnSync(exe, { encoding: 'utf8' });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^PASS: song end/);
+});
+
+test('the harness says where a tune sounds and where the host would end it', { skip }, () => {
+  // Init: volume 15, a frequency, sustain 15 with release 0, triangle and gate. Play counts its
+  // calls and lets the gate go at the 50th.
+  const tune = makePsid({
+    initCode: [0x4C, 0x32, 0x10],                                         // JMP $1032
+    moreCode: [0xA9, 0x0F, 0x8D, 0x18, 0xD4, 0xA9, 0x20, 0x8D, 0x01, 0xD4, // LDA #$0F STA $D418  LDA #$20 STA $D401
+      0xA9, 0xF0, 0x8D, 0x06, 0xD4, 0xA9, 0x11, 0x8D, 0x04, 0xD4,         // LDA #$F0 STA $D406  LDA #$11 STA $D404
+      0xA9, 0x00, 0x8D, 0x31, 0x10, 0x60],                                // LDA #0 STA count  RTS
+    playCode: [0xEE, 0x31, 0x10, 0xAD, 0x31, 0x10, 0xC9, 0x32, 0xD0, 0x05, // INC count  LDA count  CMP #50  BNE +5
+      0xA9, 0x10, 0x8D, 0x04, 0xD4, 0x60],                                // LDA #$10 STA $D404  RTS
+  });
+  const silence = (args) => {
+    const out = spawnSync(harness(), [tune, '--silence', ...args], { encoding: 'utf8' }).stdout;
+    const heard = /^# heard: first (-?\d+) last (-?\d+) silences (.*?)\r?$/m.exec(out);
+    const audible = /^# audible: first (-?\d+) last (-?\d+) silences (.*?)\r?$/m.exec(out);
+    const end = /^# length (\d+) ms( \(default\))?: ends after frame (-?\d+); in Song mode, starts again after frame (-?\d+)\r?$/m.exec(out);
+    assert.ok(heard && audible && end, out);
+    return { heard: heard.slice(1, 4), audible: audible.slice(1, 4), lengthMs: Number(end[1]), defaulted: !!end[2], endAt: Number(end[3]), restartAt: Number(end[4]) };
+  };
+  const quiet = 201;   // 4 s of PAL frames
+  const got = silence(['-n', '400']);
+  const [first, last] = got.audible.map(Number);
+  assert.ok(first <= 1 && last >= 48 && last <= 52, `audible ${got.audible}`);
+  assert.equal(got.audible[2], `${last + 1}:${400 - last - 1}e,`);
+  assert.equal(got.heard[1], got.audible[1]);   // release 0 ends within the frame
+  assert.equal(got.lengthMs, 180000);
+  assert.ok(got.defaulted);
+  assert.equal(got.endAt, last + 1 + quiet);     // no length: the silence ends it
+  assert.equal(got.restartAt, last + 1 + quiet);
+  // With a length of a minute it plays to that, silent or not.
+  const timed = silence(['-n', '3100', '--length', '60000']);
+  assert.equal(timed.lengthMs, 60000);
+  assert.ok(!timed.defaulted);
+  assert.equal(timed.endAt, Math.ceil(60000 * 985248 / 19656000));
 });

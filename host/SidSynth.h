@@ -51,6 +51,8 @@ struct SidSynth
    uint8_t osc(uint8_t v) const;
    uint8_t osc3(uint32_t cycle) { runOscillators(cycle); return osc(2); }
    uint8_t env3(uint32_t cycle) { runEnvelope(voice[2], cycle); return voice[2].level; }
+   // Voice v's envelope level at `cycle`; only that voice's envelope runs. The voice must be tracked.
+   uint8_t level(uint8_t v, uint32_t cycle) { runEnvelope(voice[v], cycle); return voice[v].level; }
    // The voice whose bit 23 syncs voice v and modulates its triangle.
    static uint8_t source(uint8_t v) { return (uint8_t)(v == 0 ? 2 : v - 1); }
    static uint8_t noiseOut(uint32_t noise);

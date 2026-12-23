@@ -59,7 +59,8 @@ function buildHarness() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sidhost-'));
   const exe = path.join(dir, process.platform === 'win32' ? 'harness.exe' : 'harness');
   const built = spawnSync(compiler, ['-std=gnu++17', '-O2', '-I', path.join(root, 'host'), '-o', exe,
-    path.join(root, 'tests/sidhost_harness.cpp'), path.join(root, 'host/SidMachine.cpp'), path.join(root, 'host/SidSynth.cpp'), path.join(root, 'host/SidLength.cpp')],
+    path.join(root, 'tests/sidhost_harness.cpp'), path.join(root, 'host/SidMachine.cpp'), path.join(root, 'host/SidSynth.cpp'), path.join(root, 'host/SidLength.cpp'),
+    path.join(root, 'host/SidSilence.cpp'), path.join(root, 'host/SidSongEnd.cpp')],
     { encoding: 'utf8', windowsHide: true });
   if (built.status !== 0) { console.error(built.stderr); process.exit(1); }
   return exe;
