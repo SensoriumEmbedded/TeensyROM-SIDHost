@@ -18,7 +18,7 @@ still have visuals beside it.
 
 ## Current state: alpha
 
-SIDHost 0.3.0 is an alpha. It plays most of HVSC, but parts of the C64 it emulates are
+SIDHost 0.4.0 is an alpha. It plays most of HVSC, but parts of the C64 it emulates are
 still being built, and some tunes play wrong or not at all. Check the lists below and
 [Known limits](#known-limits) before you report a problem.
 
