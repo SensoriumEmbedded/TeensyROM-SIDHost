@@ -205,6 +205,48 @@ FLASHMEM void SidSynth::stepEnvelope(Voice &x)
    }
 }
 
+// Whole rate steps from a step just taken (the rate counter at 0) that change nothing but the
+// counters and the level: up to the step before the next level where something changes (a new
+// exponential period, the top of the attack, the sustain level, zero). Returns how many it took
+// of `steps`; the steps it leaves, stepEnvelope takes one at a time.
+// The levels at which the exponential period changes, other than 0 and 0xFF.
+static const uint8_t ExpLevelsUp[] PROGMEM = {0x06, 0x0E, 0x1A, 0x36, 0x5D};
+static const uint8_t ExpLevelsDown[] PROGMEM = {0x5D, 0x36, 0x1A, 0x0E, 0x06};
+
+static FLASHMEM uint32_t quietSteps(SidSynth::Voice &x, uint32_t steps)
+{
+   if (x.state == SidSynth::Attack)
+   {
+      if (x.level == 0xFF) return 0;   // the next step wraps to 0 and holds there
+      uint8_t next = 0xFF;
+      for (const uint8_t at : ExpLevelsUp)
+         if (at > x.level) { next = at; break; }
+      const uint32_t room = (uint32_t)(next - x.level - 1), n = steps < room ? steps : room;
+      x.level = (uint8_t)(x.level + n);
+      return n;
+   }
+   if (!x.level || x.expCount >= x.expPeriod) return 0;   // from 0 the next decrement wraps to 0xFF
+   uint8_t floor = 0;
+   for (const uint8_t at : ExpLevelsDown)
+      if (at < x.level) { floor = at; break; }
+   const uint8_t sustain = (uint8_t)((x.sr >> 4) * 0x11);
+   if (x.state == SidSynth::DecaySustain && sustain < x.level && sustain > floor) floor = sustain;
+   const uint32_t period = x.expPeriod, toFirst = period - x.expCount;   // steps to the next decrement
+   const uint32_t room = (uint32_t)(x.level - floor - 1);                // decrements before the one that reaches floor
+   if (steps < toFirst || !room)
+   {
+      const uint32_t n = steps < toFirst - 1 ? steps : toFirst - 1;
+      x.expCount = (uint8_t)(x.expCount + n);
+      return n;
+   }
+   const uint32_t most = 1 + (steps - toFirst) / period, down = most < room ? most : room;
+   const uint32_t taken = toFirst + (down - 1) * period;
+   const uint32_t rest = steps - taken, extra = rest < period - 1 ? rest : period - 1;
+   x.level = (uint8_t)(x.level - down);
+   x.expCount = (uint8_t)extra;
+   return taken + extra;
+}
+
 FLASHMEM void SidSynth::runEnvelope(Voice &x, uint32_t cycle)
 {
    uint32_t cycles = cycle - x.envAt;
@@ -237,5 +279,6 @@ FLASHMEM void SidSynth::runEnvelope(Voice &x, uint32_t cycle)
          x.rateCount = (uint16_t)(cycles % x.ratePeriod);
          return;
       }
+      if (cycles >= x.ratePeriod) cycles -= quietSteps(x, cycles / x.ratePeriod) * x.ratePeriod;
    }
 }
