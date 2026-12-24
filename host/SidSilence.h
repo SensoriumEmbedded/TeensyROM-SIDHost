@@ -28,7 +28,8 @@ public:
    uint8_t endFrame(uint32_t cycle);
 
 private:
-   struct Chip { SidSynth synth; uint8_t volume; };
+   // The synth keeps the envelopes; the frequencies are kept here, so its oscillators stay still.
+   struct Chip { SidSynth synth; uint16_t freq[3]; uint8_t volume; };
    Chip chip_[3];
    uint16_t sid2_, sid3_;
    uint8_t chips_;      // bit c: chip c is in use

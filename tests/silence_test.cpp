@@ -44,6 +44,18 @@ int main()
    assert(one(0x11, 0) == SidSilence::Heard);
    assert(one(0x11, 0x1000, 0) == SidSilence::Heard);
    assert(one(0x10) == 0);   // a waveform with no gate has no envelope
+   assert(one(0x11, 0x0080) == Both);   // a frequency in its low byte alone
+
+   // A reset forgets the frequencies: a gate with none written since is heard, not audible.
+   {
+      SidSilence s;
+      s.reset(0, 0, 0);
+      note(s, 0xD400, 100, 0x11);
+      s.reset(Frame, 0, 0);
+      s.write(0xD418, 15, Frame + 100);
+      s.write(0xD404, 0x11, Frame + 100);
+      assert(s.endFrame(2 * Frame) == SidSilence::Heard);
+   }
 
    // A gate set in a frame's last cycles is heard once its attack starts: the frame's end is checked.
    {
@@ -88,6 +100,9 @@ int main()
       assert(s.endFrame(2 * Frame) == 0);
       for (uint8_t i = 0; i < 8; i++) s.write(0xD418, 7, 2 * Frame + 1000u * i);
       assert(s.endFrame(3 * Frame) == 0);
+      // A fast one: 256 changes in a frame are samples too, however the changes are counted.
+      for (uint32_t i = 0; i < 256; i++) s.write(0xD418, (uint8_t)(i & 1 ? 7 : 6), 3 * Frame + 70 * i);
+      assert(s.endFrame(4 * Frame) == Both);
    }
 
    // The header's second and third chips, at $DE00 and $DF00: heard only when the header names them;

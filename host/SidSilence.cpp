@@ -15,6 +15,7 @@ FLASHMEM void SidSilence::reset(uint32_t cycle, uint16_t sid2, uint16_t sid3)
       c.synth.reset(cycle, 7);
       c.synth.noiseHeld = 7;   // nothing here reads the waveforms
       c.volume = 0;
+      c.freq[0] = c.freq[1] = c.freq[2] = 0;
    }
    sid2_ = sid2;
    sid3_ = sid3;
@@ -31,10 +32,13 @@ FLASHMEM void SidSilence::check(uint32_t cycle)
       Chip &chip = chip_[c];
       for (uint8_t v = 0; v < 3; v++)
       {
-         if (!chip.synth.level(v, cycle)) continue;
-         flags_ |= Heard;
+         // A level held at 0 stays there until the next gate, and once the frame is heard only a
+         // voice that could be audible matters: neither needs its envelope brought up to now.
          const SidSynth::Voice &x = chip.synth.voice[v];
-         if (chip.volume && (x.control & 0xF0) && !(x.control & SidSynth::Test) && x.freq) { flags_ |= Audible; return; }
+         const bool audible = chip.volume && (x.control & 0xF0) && !(x.control & SidSynth::Test) && chip.freq[v];
+         if (x.holdZero || (!audible && (flags_ & Heard)) || !chip.synth.level(v, cycle)) continue;
+         flags_ |= Heard;
+         if (audible) { flags_ |= Audible; return; }
       }
    }
 }
@@ -56,10 +60,22 @@ FLASHMEM void SidSilence::write(uint16_t addr, uint8_t value, uint32_t cycle)
    const uint8_t reg = addr & 0x1F;
    if (reg == 0x18)
    {
-      if ((value & 15) != chip.volume) changes_++;
+      // Samples: the frame is both, and needs no more checks.
+      if ((value & 15) != chip.volume && ++changes_ >= DigiChanges) flags_ = Heard | Audible;
       chip.volume = value & 15;
    }
-   else chip.synth.write(reg, value, cycle);
+   else if (reg < 0x15)
+   {
+      // Only the frequency's being 0 counts here, and the pulse width not at all.
+      uint16_t &freq = chip.freq[reg / 7];
+      switch (reg % 7)
+      {
+         case 0: freq = (uint16_t)((freq & 0xFF00) | value); break;
+         case 1: freq = (uint16_t)((freq & 0x00FF) | (value << 8)); break;
+         case 2: case 3: break;
+         default: chip.synth.write(reg, value, cycle); break;
+      }
+   }
    if (flags_ != (Heard | Audible)) check(cycle);
 }
 
@@ -67,7 +83,7 @@ FLASHMEM uint8_t SidSilence::endFrame(uint32_t cycle)
 {
    checkTo(cycle);
    if (flags_ != (Heard | Audible)) check(cycle);
-   const uint8_t flags = changes_ >= DigiChanges ? (uint8_t)(Heard | Audible) : flags_;
+   const uint8_t flags = flags_;
    flags_ = changes_ = 0;
    checkAt_ = cycle + CheckCycles;
    return flags;
