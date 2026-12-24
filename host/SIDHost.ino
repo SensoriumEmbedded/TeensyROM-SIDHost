@@ -589,7 +589,7 @@ static FLASHMEM bool StartPlayback(uint8_t song0)
    if (!Machine.load(Tune)) return false;
    Machine.recordMarker = true;   // where each play call returns: the speed retimes by them
    Machine.start(song0);
-   Silence.reset(Machine.cycle(), sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr));
+   Silence.reset(Machine.cycle(), sidExtraAddr(Tune.sid2Addr), sidExtraAddr(Tune.sid3Addr), &VisScope::Model);
    Frames.init(EmptySlot(0), EmptySlot(1), (SidWrite *)WritesAddr, WritesMax);
    Frames.marker = SidMachine::DRIVER_MARKER;   // and they stay off the bus
    FramesReleased = Underruns = Overflows = 0;
@@ -727,18 +727,24 @@ static FLASHMEM void ServicePlayback()
             const BusWrite &w = f.writes[i];
             const uint32_t at = f.startCycle + call.frameAt + w.offset;
             Played.write(w.addr, w.played);
-            Silence.write(w.addr, w.played, at);
+            Silence.before(at);
             const int8_t reg = Played.sid1Reg(w.addr);
-            if (reg < 0) continue;
+            if (reg < 0)
+            {
+               Silence.write(w.addr, w.played, at);
+               continue;
+            }
             if (sampled) VisSpectrum::Spectrum.sampleTo(model, at);
             model.write((uint8_t)reg, w.played, at);
             VisSpectrum::Spectrum.write((uint8_t)reg, w.played);
+            Silence.writeSid1((uint8_t)reg, w.played, at);
          }
       }
       const uint32_t end = f.startCycle + Machine.cyclesPerFrame();
+      const uint8_t heard = Silence.endFrame(end);
       if (sampled) VisSpectrum::Spectrum.sampleTo(model, end);
       model.run(end);
-      const SidSongEnd::Action action = SongEnd.frame(Silence.endFrame(end), Repeat, CurrentSong + 1 == Tune.songs);
+      const SidSongEnd::Action action = SongEnd.frame(heard, Repeat, CurrentSong + 1 == Tune.songs);
       if (PendingEnd == SidSongEnd::Play) PendingEnd = action;
       Frames.release();
       played = true;

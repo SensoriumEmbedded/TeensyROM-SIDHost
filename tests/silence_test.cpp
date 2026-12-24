@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Silence (host/SidSilence.h): heard and audible frames from a tune's writes, the checks inside a
-// frame that has no writes, sample players, and each chip on its own volume.
+// frame that has no writes, sample players, each chip on its own volume, and SID 1 read from the
+// caller's model as the host feeds it.
 // Build: c++ -std=gnu++17 -I host tests/silence_test.cpp host/SidSilence.cpp host/SidSynth.cpp
 #undef NDEBUG
 #include <assert.h>
@@ -137,6 +138,70 @@ int main()
       s.reset(0, 0, 0);
       note(s, 0xD500, 100, 0x11);
       assert(s.endFrame(Frame) == Both);
+   }
+
+   // SID 1 read from the caller's model gives the flags the detector's own copy gives, frame by
+   // frame, however far the model runs between writes (the spectrum samples it every 45 cycles):
+   // random writes over 3,000 frames, with releases and attacks that end between them, and every
+   // 300 frames 100 in which gates only close. Reading the model leaves it as a second one fed
+   // alike shows it.
+   {
+      uint32_t seed = 12345;
+      auto rnd = [&seed](uint32_t n) { seed = seed * 1103515245u + 12345u; return (seed >> 8) % n; };
+      static SidSilence own, shared, decoded;   // decoded: SID 1's writes through write(), not writeSid1()
+      static SidSynth model, ref;
+      own.reset(0, 0xDE00, 0);
+      model.reset(0);
+      ref.reset(0);
+      shared.reset(0, 0xDE00, 0, &model);
+      decoded.reset(0, 0xDE00, 0, &model);
+      auto run = [&](uint32_t to)
+      {
+         model.run(to);
+         ref.run(to);
+         for (uint8_t v = 0; v < 3; v++)
+            assert(model.voice[v].level == ref.voice[v].level && model.voice[v].rateCount == ref.voice[v].rateCount &&
+                   model.voice[v].expCount == ref.voice[v].expCount && model.voice[v].envAt == ref.voice[v].envAt);
+      };
+      uint32_t seen[4] = {}, last = 0;
+      for (uint32_t frame = 0; frame < 3000; frame++)
+      {
+         const uint32_t start = frame * Frame, end = start + Frame;
+         uint32_t at = start;
+         for (uint32_t n = rnd(4) ? rnd(12) : 0; n; n--)
+         {
+            at += 1 + rnd((end - at) / 2);
+            if (at >= end) break;
+            static const uint8_t Regs[] = {0x00, 0x01, 0x04, 0x04, 0x04, 0x05, 0x06, 0x18, 0x07, 0x0B, 0x0B, 0x0C, 0x0D, 0x12, 0x13, 0x02};
+            const uint8_t reg = Regs[rnd(sizeof Regs)];
+            uint8_t value = (uint8_t)rnd(256);
+            if (reg == 0x18) value = rnd(4) ? 15 : 0;
+            if (reg % 7 == 1 && reg < 0x15 && rnd(3) == 0) value = 0;
+            if (frame % 300 >= 200 && reg % 7 == 4 && reg < 0x15) value &= 0xFE;
+            if (frame % 300 >= 200 && reg % 7 == 6 && reg < 0x15) value &= 0xF3;
+            const uint16_t addr = (uint16_t)((rnd(8) ? 0xD400 : 0xDE00) + reg);
+            own.write(addr, value, at);
+            shared.before(at);
+            decoded.before(at);
+            if (addr < 0xD800)
+            {
+               for (uint32_t k = rnd(4); k; k--) run(last + rnd(at - last));   // never past `at`
+               model.write(reg, value, at);
+               ref.write(reg, value, at);
+            }
+            if (addr < 0xD800) shared.writeSid1(reg, value, at);
+            else shared.write(addr, value, at);
+            decoded.write(addr, value, at);
+            last = at;
+         }
+         const uint8_t a = own.endFrame(end), b = shared.endFrame(end), c = decoded.endFrame(end);
+         for (uint32_t k = rnd(3); k; k--) run(last + rnd(end - last));
+         run(end);
+         last = end;
+         assert(a == b && a == c);
+         seen[a]++;
+      }
+      assert(seen[0] > 100 && seen[SidSilence::Heard] > 100 && seen[Both] > 100);
    }
 
    puts("PASS: silence");

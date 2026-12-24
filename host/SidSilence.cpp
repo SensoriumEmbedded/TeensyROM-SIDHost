@@ -8,7 +8,7 @@
 #define FLASHMEM
 #endif
 
-FLASHMEM void SidSilence::reset(uint32_t cycle, uint16_t sid2, uint16_t sid3)
+FLASHMEM void SidSilence::reset(uint32_t cycle, uint16_t sid2, uint16_t sid3, const SidSynth *sid1)
 {
    for (Chip &c : chip_)
    {
@@ -17,6 +17,7 @@ FLASHMEM void SidSilence::reset(uint32_t cycle, uint16_t sid2, uint16_t sid3)
       c.volume = 0;
       c.freq[0] = c.freq[1] = c.freq[2] = 0;
    }
+   sid1_ = sid1;
    sid2_ = sid2;
    sid3_ = sid3;
    chips_ = (uint8_t)(1 | (sid2 ? 2 : 0) | (sid3 ? 4 : 0));
@@ -30,13 +31,15 @@ FLASHMEM void SidSilence::check(uint32_t cycle)
    {
       if (!(chips_ & (1 << c))) continue;
       Chip &chip = chip_[c];
+      const SidSynth *const shared = c == 0 ? sid1_ : nullptr;
       for (uint8_t v = 0; v < 3; v++)
       {
          // A level held at 0 stays there until the next gate, and once the frame is heard only a
          // voice that could be audible matters: neither needs its envelope brought up to now.
-         const SidSynth::Voice &x = chip.synth.voice[v];
-         const bool audible = chip.volume && (x.control & 0xF0) && !(x.control & SidSynth::Test) && chip.freq[v];
-         if (x.holdZero || (!audible && (flags_ & Heard)) || !chip.synth.level(v, cycle)) continue;
+         const SidSynth::Voice &x = shared ? shared->voice[v] : chip.synth.voice[v];
+         const bool audible = chip.volume && (x.control & 0xF0) && !(x.control & SidSynth::Test) && (shared ? x.freq : chip.freq[v]);
+         if (x.holdZero || (!audible && (flags_ & Heard))) continue;
+         if (!(shared ? shared->levelAt(v, cycle) : chip.synth.level(v, cycle))) continue;
          flags_ |= Heard;
          if (audible) { flags_ |= Audible; return; }
       }
@@ -58,13 +61,8 @@ FLASHMEM void SidSilence::write(uint16_t addr, uint8_t value, uint32_t cycle)
    checkTo(cycle);
    Chip &chip = chip_[c];
    const uint8_t reg = addr & 0x1F;
-   if (reg == 0x18)
-   {
-      // Samples: the frame is both, and needs no more checks.
-      if ((value & 15) != chip.volume && ++changes_ >= DigiChanges) flags_ = Heard | Audible;
-      chip.volume = value & 15;
-   }
-   else if (reg < 0x15)
+   if (reg == 0x18) volume(chip, value);
+   else if (reg < 0x15 && !(c == 0 && sid1_))
    {
       // Only the frequency's being 0 counts here, and the pulse width not at all.
       uint16_t &freq = chip.freq[reg / 7];
