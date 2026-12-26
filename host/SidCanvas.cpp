@@ -7,6 +7,7 @@
 #include <Arduino.h>
 #else
 #define FLASHMEM
+#define PROGMEM
 #endif
 
 FLASHMEM void SidCanvas::init(const SidCanvasMem &mem, uint8_t color)
@@ -35,10 +36,41 @@ FLASHMEM void SidCanvas::put(uint8_t col, uint8_t row, uint8_t code, uint8_t col
    m_.color[row * Cols + col] = color & 0x0F;
 }
 
+// A Windows-1252 byte above 127 as plain letters, since the character set has no accents: HVSC's
+// header strings use that code page. Two letters for a ligature, sharp s or thorn.
+static FLASHMEM const char *plainLetters(uint8_t c)
+{
+   // $C0-$DF; $E0-$FE are their lowercase forms, which show as the same capitals.
+   static const char Accented[32][3] PROGMEM = {
+      "A", "A", "A", "A", "A", "A", "AE", "C", "E", "E", "E", "E", "I", "I", "I", "I",
+      "D", "N", "O", "O", "O", "O", "O", "?", "O", "U", "U", "U", "U", "Y", "TH", "SS",
+   };
+   if (c >= 0xC0) return c == 0xFF ? "Y" : Accented[c & 0x1F];
+   switch (c)
+   {
+   case 0x8A: case 0x9A: return "S";
+   case 0x8C: case 0x9C: return "OE";
+   case 0x8E: case 0x9E: return "Z";
+   case 0x9F: return "Y";
+   case 0xAA: return "A";
+   case 0xBA: return "O";
+   }
+   return "?";
+}
+
 FLASHMEM uint8_t SidCanvas::text(uint8_t col, uint8_t row, const char *s, uint8_t color, uint8_t width)
 {
    uint8_t n = 0;
-   for (; col + n < Cols && (!width || n < width) && s[n]; n++) put(col + n, row, screenCode(s[n]), color);
+   const auto room = [&] { return col + n < Cols && (!width || n < width); };
+   for (; *s && room(); s++)
+   {
+      if ((uint8_t)*s < 0x80)
+      {
+         put(col + n++, row, screenCode(*s), color);
+         continue;
+      }
+      for (const char *p = plainLetters((uint8_t)*s); *p && room(); p++) put(col + n++, row, screenCode(*p), color);
+   }
    for (; col + n < Cols && n < width; n++) put(col + n, row, Space, color);
    return n;
 }

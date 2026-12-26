@@ -82,6 +82,19 @@ int main()
    // A field cuts a longer string, leaving the cells after it alone.
    assert(c.text(20, 12, "LONGNAME^", 1, 4) == 4 && c.codeAt(23, 12) == 'G' - '@' && c.codeAt(24, 12) == SidCanvas::Space);
    assert(c.text(30, 12, "^", 1) == 1 && c.codeAt(30, 12) == 0x1E);   // the up arrow
+   // Windows-1252 letters as plain letters, two for a ligature, sharp s or thorn; other bytes
+   // above 127 as '?'. Cut by the field and the edge in the middle of two letters.
+   const auto shows = [&](uint8_t col, uint8_t row, const char *want) {
+      for (uint8_t i = 0; want[i]; i++)
+         if (c.codeAt(col + i, row) != SidCanvas::screenCode(want[i])) return false;
+      return true;
+   };
+   assert(c.text(0, 15, "\xC1""d\xE1m D\xE1vidovics", 1) == 15 && shows(0, 15, "ADAM DAVIDOVICS"));
+   assert(c.text(0, 15, "Gr\xF6\xDF""e \xC6\xE6\xDE\xFE \xD8\xF8\xFF", 1) == 19 && shows(0, 15, "GROSSE AEAETHTH OOY"));
+   assert(c.text(0, 15, "\x8A\x9E\x9F\x8C\x9C\xAA\xBA \xD7\xF7\xB0\x80", 1, 40) == 40 && shows(0, 15, "SZYOEOEAO ????"));
+   assert(c.codeAt(14, 15) == SidCanvas::Space);
+   assert(c.text(0, 15, "A\xDF", 1, 2) == 2 && shows(0, 15, "AS"));
+   assert(c.text(39, 15, "\xC6", 1) == 1 && c.codeAt(39, 15) == 1);
    c.line(14, "HI", 5);
    assert(c.codeAt(1, 14) == 9 && c.codeAt(39, 14) == SidCanvas::Space && c.colorAt(39, 14) == 5);
    c.put(40, 0, 1, 1);   // off the screen: ignored

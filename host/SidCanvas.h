@@ -36,7 +36,9 @@ public:
 
    void put(uint8_t col, uint8_t row, uint8_t code, uint8_t color);
    // Writes `s` as screen codes from (col, row) into a field of `width` cells if given: cut to
-   // it, or padded with spaces. Clipped at the right edge. Returns the cells written.
+   // it, or padded with spaces. Clipped at the right edge. Returns the cells written. Bytes above
+   // 127 are Windows-1252: a letter shows as its plain letter (or two: AE, OE, SS, TH), the rest
+   // as '?'.
    uint8_t text(uint8_t col, uint8_t row, const char *s, uint8_t color, uint8_t width = 0);
    void line(uint8_t row, const char *s, uint8_t color) { text(0, row, s, color, Cols); }
    // `width` cells from (col, row): value/full of them solid in `color`, the rest in `emptyColor`.
