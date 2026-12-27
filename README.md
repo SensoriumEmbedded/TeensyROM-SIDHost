@@ -18,7 +18,7 @@ still have visuals beside it.
 
 ## Current state: alpha
 
-SIDHost 0.4.0 is an alpha. It plays most of HVSC, but parts of the C64 it emulates are
+SIDHost 0.4.1 is an alpha. It plays most of HVSC, but parts of the C64 it emulates are
 still being built, and some tunes play wrong or not at all. Check the lists below and
 [Known limits](#known-limits) before you report a problem.
 
@@ -33,10 +33,9 @@ still being built, and some tunes play wrong or not at all. Check the lists belo
   machine's standard, at its own speed, is kept in step with your machine's screen, so
   the screen does not delay its writes a second time.
 * Five views, the built-in player's keys, voice muting and speed control.
-* Song lengths from HVSC's song length file, after 0.4.0 (in the next release): each song
-  plays its length, then the next starts. `R` repeats a song or the whole tune.
-* Tune facts from HVSC's STIL file, after 0.4.0 (in the next release): `F2` shows what it
-  says about the song playing.
+* Song lengths from HVSC's song length file: each song plays its length, then the next
+  starts. `R` repeats a song or the whole tune.
+* Tune facts from HVSC's STIL file: `F2` shows what it says about the song playing.
 * Tested so far on a C64 Ultimate, a C64 with a Kawari (NTSC and PAL) and an NTSC C128.
 
 ### Not yet, and planned
@@ -103,9 +102,8 @@ there and stays silent.
 
 ### Song lengths
 
-After 0.4.0, in the next release. Each song plays for its length in HVSC's song length
-file, then the next song starts, and SIDHost stops after the last. The song line shows
-the time played and the length.
+Each song plays for its length in HVSC's song length file, then the next song starts,
+and SIDHost stops after the last. The song line shows the time played and the length.
 
 * SIDHost looks for `DOCUMENTS/Songlengths.md5` in the tune's folder and each folder above
   it, so it finds the file in a copy of HVSC anywhere on the SD card. For tunes outside
@@ -119,12 +117,11 @@ the time played and the length.
 
 ### Tune facts
 
-After 0.4.0, in the next release. `F2` shows what HVSC's STIL file says about the song
-playing: its name, the music it covers and who wrote that, and comments from the composer
-or the collection. After it come the comment for the whole file, the comment for its
-folder, and the tune's entry in HVSC's list of known bugs. The line above the help says
-`F2 info` when there is something to show. A long entry takes more than one page: `F2`
-again turns the page.
+`F2` shows what HVSC's STIL file says about the song playing: its name, the music it
+covers and who wrote that, and comments from the composer or the collection. After it
+come the comment for the whole file, the comment for its folder, and the tune's entry in
+HVSC's list of known bugs. The line above the help says `F2 info` when there is something
+to show. A long entry takes more than one page: `F2` again turns the page.
 
 * SIDHost looks for `DOCUMENTS/STIL.txt` and `DOCUMENTS/BUGlist.txt` the way it looks for
   the song length file, else in `/sidhost/`. Both come with HVSC. Without the whole
@@ -148,14 +145,14 @@ The keys follow TeensyROM's built-in SID player.
 | CRSR up / down | Speed up or down by a big step (2 %), repeating while held |
 | `L` | Switch the speed steps between linear and log |
 | `D` | Back to normal speed |
-| `R` | Repeat: off (songs play in turn, then SIDHost stops), song (the song plays on, and starts again after 4 seconds of silence) or all (after the last song, the first). Off at each launch. After 0.4.0 |
+| `R` | Repeat: off (songs play in turn, then SIDHost stops), song (the song plays on, and starts again after 4 seconds of silence) or all (after the last song, the first). Off at each launch |
 | `1`, `2`, `3` | Mute or unmute a voice. Its note fades out, and unmuted it comes back at once with a fresh attack. The views keep showing what the tune plays, with the muted voice in grey |
 | `F1` | Lights: each SID register as the tune writes it, and a bar per voice |
 | `F3` | Piano roll: the notes of each voice, scrolling |
 | `F5` | Oscilloscope: each voice's waveform, through the filter when the tune routes it there |
 | `F7` | Spectrum analyzer |
 | `F8` (Shift+F7) | Stats: the player's own counters, for reports |
-| `F2` (Shift+F1) | Info: the song's text from HVSC's STIL file, and again for its next page. After 0.4.0 |
+| `F2` (Shift+F1) | Info: the song's text from HVSC's STIL file, and again for its next page |
 | `X` | Back to the TeensyROM menu |
 
 ## Known limits
