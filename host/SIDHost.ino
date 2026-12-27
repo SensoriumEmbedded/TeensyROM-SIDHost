@@ -217,6 +217,8 @@ enum : uint8_t { ViewFirstRow = 8, ViewLastRow = 18, ViewRows = ViewLastRow - Vi
                  MuteDigitsCol = 28, SpeedRow = 20, TimedRow = 22 };   // the help row's 123
 // Row 22's F2 note, between the repeat mode (15 columns) and the timing (12 at most).
 enum : uint8_t { InfoKeyCol = 16, InfoKeyWidth = 12 };
+// Info leaves the view area's last row blank, so its text does not run into the song row.
+enum : uint8_t { InfoRows = ViewRows - 1 };
 static SidState Played;
 static SidMute Mute;   // silences Played.muted's voices on the chip
 static SidSpeed Speed;   // the playback speed, as the menu's SID player sets it; normal at each launch
@@ -1125,14 +1127,14 @@ static FLASHMEM void StatsFrame(const SidState &, SidCanvas &) {}   // the count
 static FLASHMEM void InfoEnter(SidCanvas &c)
 {
    if (!TuneLoaded) return;
-   static const uint8_t KindColor[] = {1, 15, 15, 10, 12};   // song, file, folder, bug, note
-   SidStilRow rows[ViewRows];
+   static const uint8_t KindColor[] = {14, 15, 15, 10, 12};   // song, file, folder, bug, note
+   SidStilRow rows[InfoRows];
    const uint16_t song = (uint16_t)(CurrentSong + 1);
-   StilRows = sidStilRows(Stil, song, (uint16_t)(StilPage * ViewRows), ViewRows, rows);
-   if (StilPage && StilPage * ViewRows >= StilRows)
+   StilRows = sidStilRows(Stil, song, (uint16_t)(StilPage * InfoRows), InfoRows, rows);
+   if (StilPage && StilPage * InfoRows >= StilRows)
    {
       StilPage = 0;
-      StilRows = sidStilRows(Stil, song, 0, ViewRows, rows);
+      StilRows = sidStilRows(Stil, song, 0, InfoRows, rows);
    }
    if (!StilRows)
    {
@@ -1142,7 +1144,7 @@ static FLASHMEM void InfoEnter(SidCanvas &c)
       c.line(ViewFirstRow, line, 12);
       return;
    }
-   const uint16_t shown = StilRows - StilPage * ViewRows < ViewRows ? StilRows - StilPage * ViewRows : ViewRows;
+   const uint16_t shown = StilRows - StilPage * InfoRows < InfoRows ? StilRows - StilPage * InfoRows : InfoRows;
    for (uint16_t i = 0; i < shown; i++) c.line((uint8_t)(ViewFirstRow + i), rows[i].text, KindColor[rows[i].kind]);
 }
 
@@ -1152,7 +1154,7 @@ static FLASHMEM void InfoFrame(const SidState &, SidCanvas &) {}   // drawn on e
 static FLASHMEM void ShowInfoKey()
 {
    char text[InfoKeyWidth + 1] = "";
-   const uint16_t pages = (uint16_t)((StilRows + ViewRows - 1) / ViewRows);
+   const uint16_t pages = (uint16_t)((StilRows + InfoRows - 1) / InfoRows);
    if (StilRows && View == InfoView && pages > 1)
    {
       if (pages < 10) snprintf(text, sizeof text, "F2 info %u/%u", StilPage + 1, pages);
@@ -1165,7 +1167,7 @@ static FLASHMEM void ShowInfoKey()
 // F2: the Info view, and in it the next page, the first after the last.
 static FLASHMEM void InfoKey()
 {
-   StilPage = View == InfoView && (StilPage + 1) * ViewRows < StilRows ? StilPage + 1 : 0;
+   StilPage = View == InfoView && (StilPage + 1) * InfoRows < StilRows ? StilPage + 1 : 0;
    SetView(InfoView);
 }
 
