@@ -35,6 +35,8 @@ still being built, and some tunes play wrong or not at all. Check the lists belo
 * Five views, the built-in player's keys, voice muting and speed control.
 * Song lengths from HVSC's song length file, after 0.4.0 (in the next release): each song
   plays its length, then the next starts. `R` repeats a song or the whole tune.
+* Tune facts from HVSC's STIL file, after 0.4.0 (in the next release): `F2` shows what it
+  says about the song playing.
 * Tested so far on a C64 Ultimate, a C64 with a Kawari (NTSC and PAL) and an NTSC C128.
 
 ### Not yet, and planned
@@ -48,8 +50,8 @@ Roughly in the order they will come:
   NMI, are more than the TeensyROM can emulate in real time: they stutter, and a short
   key tap can be missed (hold the key a moment longer). Planned: more of them in real
   time, and a key that blanks the screen so no badline delays their writes.
-* **Playlists, browsing and tune facts** inside SIDHost, from HVSC's STIL file, with
-  composer pictures. Today SIDHost plays the songs of the one tune it was launched with.
+* **Playlists, browsing and composer pictures** inside SIDHost. Today SIDHost plays the
+  songs of the one tune it was launched with.
 * **Two and three SIDs** in the views and muting. Today such a tune writes every chip, at
   the addresses its file gives, so they play where your machine has a chip there, but
   muting and the views follow the first one.
@@ -115,6 +117,25 @@ the time played and the length.
   that takes a minute to set up shows 0:00 until its first note.
 * A song that never makes a sound ends 3:00 after its length.
 
+### Tune facts
+
+After 0.4.0, in the next release. `F2` shows what HVSC's STIL file says about the song
+playing: its name, the music it covers and who wrote that, and comments from the composer
+or the collection. After it come the comment for the whole file, the comment for its
+folder, and the tune's entry in HVSC's list of known bugs. The line above the help says
+`F2 info` when there is something to show. A long entry takes more than one page: `F2`
+again turns the page.
+
+* SIDHost looks for `DOCUMENTS/STIL.txt` and `DOCUMENTS/BUGlist.txt` the way it looks for
+  the song length file, else in `/sidhost/`. Both come with HVSC. Without the whole
+  collection, `STIL.txt` is one file on
+  [HVSC's site](https://hvsc.c64.org/download/C64Music/DOCUMENTS/STIL.txt).
+* STIL lists tunes by their path in HVSC. SIDHost takes a tune's path from the song length
+  file, which finds a renamed or moved file by its contents; else from where the tune sits
+  in a copy of HVSC, or from its `MUSICIANS`, `DEMOS` or `GAMES` folder. Take `STIL.txt`
+  and `Songlengths.md5` from the same HVSC release, since tunes move between releases.
+* The text shows in capitals, and accented letters as plain ones.
+
 ## Keys
 
 The keys follow TeensyROM's built-in SID player.
@@ -134,6 +155,7 @@ The keys follow TeensyROM's built-in SID player.
 | `F5` | Oscilloscope: each voice's waveform, through the filter when the tune routes it there |
 | `F7` | Spectrum analyzer |
 | `F8` (Shift+F7) | Stats: the player's own counters, for reports |
+| `F2` (Shift+F1) | Info: the song's text from HVSC's STIL file, and again for its next page. After 0.4.0 |
 | `X` | Back to the TeensyROM menu |
 
 ## Known limits
