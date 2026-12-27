@@ -14,7 +14,8 @@
 //   (install the .TRH it writes with the core's tools/bench/hostinstall.py)
 //
 // Keys on the C64: X returns to the menu (so does the menu button, or resetting
-// the C64). C captures the song as the real 6510 plays it (tools/README.md).
+// the C64). C captures the song as the real 6510 plays it (tools/README.md). F2
+// shows the song's text from HVSC's STIL.txt.
 
 #include <SD.h>
 #include <EEPROM.h>
@@ -49,6 +50,7 @@ Stream *CmdChannel = &Serial;
 #include "SidLength.h"
 #include "SidSilence.h"
 #include "SidSongEnd.h"
+#include "SidStil.h"
 #include "VisLights.h"
 #include "VisRoll.h"
 #include "VisScope.h"
@@ -98,9 +100,10 @@ enum : uint32_t {
    PlotAddr     = SpansAddr + SpansMax * sizeof(SidSpan),
    SpectrumAddr = (PlotAddr + 3 * SidPlot::Bytes + 31) & ~31u,
    SpectrumBytes = (3 * SidSpectrum::Size + SidSpectrum::Size / 2 + 1) * sizeof(float),
-   // The songs' lengths, found once a launch: below CaptureAddr too.
+   // The songs' lengths and the tune's STIL entries, found once a launch: below CaptureAddr too.
    LengthsAddr  = (SpectrumAddr + SpectrumBytes + 31) & ~31u,
-   WritesAddr   = LengthsAddr + SidLengthFinder::MaxSongs * sizeof(uint32_t),
+   StilAddr     = LengthsAddr + SidLengthFinder::MaxSongs * sizeof(uint32_t),
+   WritesAddr   = StilAddr + SidStilBytes,
    WritesMax    = 4096,                     // one frame's writes, before they are cut into calls
    SlotCallsMax  = 1024,                    // per frame slot; the HVSC corpus peaks at 258 calls and 419 writes a frame
    SlotWritesMax = WritesMax,
@@ -110,7 +113,7 @@ enum : uint32_t {
 };
 static_assert((uint32_t)Ram2End <= (uint32_t)VM_FAIL_BASE, "emulator buffers overlap the fail record");
 
-// The database is read through the writes' buffer, which nothing uses before a tune plays.
+// The databases are read through the writes' buffer, which nothing uses before a tune plays.
 enum : uint32_t { LengthChunkAddr = WritesAddr, LengthChunk = 16384 };
 static_assert(LengthChunk <= WritesMax * sizeof(SidWrite), "the database's chunks fit the writes' buffer");
 
@@ -155,6 +158,11 @@ static char TunePath[sizeof(VmLaunchRecord::content)];
 static uint32_t *const SongLengths = (uint32_t *)LengthsAddr;   // in milliseconds, for songs 1-SongLengthCount
 static uint16_t SongLengthCount;
 static const char *LengthsNote;   // why songs get SidSongEnd's default length, for the screen
+static char HvscPath[SidLengthFinder::PathMax];   // the tune's, as Songlengths.md5 names it; "" if not
+static SidStilText Stil;          // the tune's STIL and BUGlist entries, in RAM2
+static const char *StilWhy;      // why the tune has no STIL text, for the Info view
+static uint16_t StilRows;         // the current song's rows in the Info view
+static uint16_t StilPage;         // the page it shows
 
 static SidFramePair Frames;
 static bool Playing, Paused;
@@ -195,16 +203,20 @@ static uint8_t KeyCount;
 static uint8_t RepeatCode;        // the cursor key held, 0 for none
 static uint32_t RepeatAtmS;       // when it next repeats
 
-// The views F1, F3, F5, F7 and F8 (Shift+F7) switch between. Each draws rows ViewFirstRow-ViewLastRow from
-// SID 1 as the tune has played it; the rest of the screen is the same in all of them.
+// The views F1, F3, F5, F7 and F8 (Shift+F7) switch between, and Info on F2 (Shift+F1). Each draws rows
+// ViewFirstRow-ViewLastRow, the pictures from SID 1 as the tune has played it; the rest of the screen is the
+// same in all of them.
 struct SidVisual
 {
    const char *name;                                // on the bottom row
    void (*enter)(SidCanvas &);                      // what stays while the view shows
    void (*frame)(const SidState &, SidCanvas &);    // after each frame the player finishes
 };
-enum : uint8_t { LightsView, RollView, ScopeView, SpectrumView, StatsView, ViewCount };   // F1, F3, F5, F7, F8
-enum : uint8_t { ViewFirstRow = 8, ViewLastRow = 18, ViewBarRow = 24, MuteDigitsCol = 28, SpeedRow = 20, TimedRow = 22 };   // the help row's 123
+enum : uint8_t { LightsView, RollView, ScopeView, SpectrumView, StatsView, InfoView, ViewCount };   // F1, F3, F5, F7, F8, F2
+enum : uint8_t { ViewFirstRow = 8, ViewLastRow = 18, ViewRows = ViewLastRow - ViewFirstRow + 1, ViewBarRow = 24,
+                 MuteDigitsCol = 28, SpeedRow = 20, TimedRow = 22 };   // the help row's 123
+// Row 22's F2 note, between the repeat mode (15 columns) and the timing (12 at most).
+enum : uint8_t { InfoKeyCol = 16, InfoKeyWidth = 12 };
 static SidState Played;
 static SidMute Mute;   // silences Played.muted's voices on the chip
 static SidSpeed Speed;   // the playback speed, as the menu's SID player sets it; normal at each launch
@@ -227,6 +239,7 @@ static FLASHMEM void SetView(uint8_t view);
 static FLASHMEM void DrawView();
 static FLASHMEM void ShowMutes();
 static FLASHMEM void ShowSpeed();
+static FLASHMEM void ShowInfoKey();
 
 // ------------------------------------------------------------- the way back
 
@@ -334,29 +347,37 @@ static FLASHMEM void ShowCanvas()
 
 // ------------------------------------------------------------- the tune
 
-// HVSC's DOCUMENTS/Songlengths.md5 in the first folder up from the tune's that has one, so HVSC
-// may sit anywhere on the card; else /sidhost/Songlengths.md5.
-static FLASHMEM bool OpenSongLengths(FsFile &f)
+// One of HVSC's DOCUMENTS (Songlengths.md5, STIL.txt, BUGlist.txt) in the first folder up from the
+// tune's that has one, so HVSC may sit anywhere on the card; else in /sidhost/. root, if given, gets
+// the folder that holds DOCUMENTS ("" for the card's root), and stays "" for /sidhost/.
+static FLASHMEM bool OpenDocument(const char *name, FsFile &f, char *root = nullptr, bool *inHvsc = nullptr)
 {
    char path[sizeof TunePath + 32];
+   if (root) root[0] = 0;
+   if (inHvsc) *inHvsc = false;
    strcpy(path, TunePath);
    for (char *slash = strrchr(path, '/'); slash; slash = strrchr(path, '/'))
    {
-      strcpy(slash + 1, "DOCUMENTS/Songlengths.md5");
+      snprintf(slash + 1, sizeof path - (size_t)(slash + 1 - path), "DOCUMENTS/%s", name);
       f = SD.sdfs.open(path, O_RDONLY);
-      if (f) return true;
       *slash = 0;
+      if (!f) continue;
+      if (root) strcpy(root, path);
+      if (inHvsc) *inHvsc = true;
+      return true;
    }
-   f = SD.sdfs.open("/sidhost/Songlengths.md5", O_RDONLY);
+   snprintf(path, sizeof path, "/sidhost/%s", name);
+   f = SD.sdfs.open(path, O_RDONLY);
    return (bool)f;
 }
 
 static FLASHMEM void FindSongLengths(const uint8_t *file, uint32_t size)
 {
    SongLengthCount = 0;
+   HvscPath[0] = 0;
    LengthsNote = "No Songlengths.md5: 3:00 a song";
    FsFile f;
-   if (!OpenSongLengths(f)) return;
+   if (!OpenDocument("Songlengths.md5", f)) return;
    uint8_t md5[16];
    SidMd5::of(file, size, md5);
    SidLengthFinder finder;
@@ -367,7 +388,40 @@ static FLASHMEM void FindSongLengths(const uint8_t *file, uint32_t size)
    if (!done) finder.finish();
    f.close();
    SongLengthCount = finder.count();
+   strcpy(HvscPath, finder.path());
    LengthsNote = finder.found() ? nullptr : "Not in Songlengths.md5: 3:00 a song";
+}
+
+// One file's search, through the writes' buffer, into Stil's buffer from `used`.
+static FLASHMEM void SearchStil(FsFile &f, const char *path, uint16_t &used, bool grouped, SidStilEntry &tune, SidStilEntry *folder)
+{
+   SidStilFinder finder;
+   finder.begin(path, (char *)StilAddr, used, SidStilBytes, grouped);
+   char *const chunk = (char *)LengthChunkAddr;
+   bool done = false;
+   for (int n; !done && (n = f.read(chunk, LengthChunk)) > 0;) done = finder.feed(chunk, (size_t)n);
+   f.close();
+   tune = finder.tune();
+   if (folder) *folder = finder.folder();
+   used = finder.used();
+}
+
+// The tune's STIL entry and its folder's, from STIL.txt, and its entry in BUGlist.txt, for the Info
+// view. Found by the path Songlengths.md5 gave, so after FindSongLengths.
+static FLASHMEM void FindStil()
+{
+   Stil = SidStilText{(const char *)StilAddr, {}, {}, {}};
+   char root[sizeof TunePath];
+   bool inHvsc;
+   FsFile f;
+   if (!OpenDocument("STIL.txt", f, root, &inHvsc)) { StilWhy = "No STIL.txt"; return; }
+   SidStilSource source;
+   const char *path = sidStilPath(HvscPath, TunePath, inHvsc ? root : nullptr, source);
+   if (!path) { f.close(); StilWhy = "No HVSC path for this tune"; return; }
+   uint16_t used = 0;
+   SearchStil(f, path, used, true, Stil.tune, &Stil.folder);
+   if (OpenDocument("BUGlist.txt", f)) SearchStil(f, path, used, false, Stil.bug, nullptr);
+   StilWhy = Stil.tune.found || Stil.folder.found || Stil.bug.found ? nullptr : "Not in STIL.txt";
 }
 
 static FLASHMEM void LoadTune()
@@ -390,6 +444,7 @@ static FLASHMEM void LoadTune()
    if (!read) { strcpy(Status, "File too large or unreadable"); return; }
    if (!sidParse(file, size, Tune)) { strcpy(Status, "Header rejected"); return; }
    FindSongLengths(file, size);
+   FindStil();
    TuneLoaded = true;
    CurrentSong = (uint8_t)(Tune.startSong - 1);
 }
@@ -576,12 +631,16 @@ static FLASHMEM void ShowSong()
    const char *timed = sidSpeedIsCia(Tune, CurrentSong) ? "CIA timed" : "raster timed";
    Canvas.line(TimedRow, RepeatText[Repeat], 15);
    Canvas.text((uint8_t)(SidCanvas::Cols - strlen(timed)), TimedRow, timed, 15);
+   ShowInfoKey();
 }
 
 static FLASHMEM bool StartPlayback(uint8_t song0)
 {
    CurrentSong = song0;
    Paused = false;
+   StilRows = sidStilRows(Stil, (uint16_t)(song0 + 1), 0, 0, nullptr);
+   StilPage = 0;
+   if (View == InfoView) SetView(InfoView);
    Machine.init(EmuMem(), Tune.clock == 2);
    SongEnd.start(song0 < SongLengthCount ? SongLengths[song0] : 0, Machine.cyclesPerFrame(), Machine.ntsc() ? NtscClockHz : PalClockHz);
    PendingEnd = SidSongEnd::Play;
@@ -1062,12 +1121,61 @@ static FLASHMEM void StatsEnter(SidCanvas &c)
 
 static FLASHMEM void StatsFrame(const SidState &, SidCanvas &) {}   // the counters go once a second
 
+// The song's text from STIL.txt and BUGlist.txt, a page of rows at a time.
+static FLASHMEM void InfoEnter(SidCanvas &c)
+{
+   if (!TuneLoaded) return;
+   static const uint8_t KindColor[] = {1, 15, 15, 10, 12};   // song, file, folder, bug, note
+   SidStilRow rows[ViewRows];
+   const uint16_t song = (uint16_t)(CurrentSong + 1);
+   StilRows = sidStilRows(Stil, song, (uint16_t)(StilPage * ViewRows), ViewRows, rows);
+   if (StilPage && StilPage * ViewRows >= StilRows)
+   {
+      StilPage = 0;
+      StilRows = sidStilRows(Stil, song, 0, ViewRows, rows);
+   }
+   if (!StilRows)
+   {
+      char line[41];
+      if (StilWhy) snprintf(line, sizeof line, "%s", StilWhy);
+      else snprintf(line, sizeof line, "Nothing in STIL.txt for song %u", song);
+      c.line(ViewFirstRow, line, 12);
+      return;
+   }
+   const uint16_t shown = StilRows - StilPage * ViewRows < ViewRows ? StilRows - StilPage * ViewRows : ViewRows;
+   for (uint16_t i = 0; i < shown; i++) c.line((uint8_t)(ViewFirstRow + i), rows[i].text, KindColor[rows[i].kind]);
+}
+
+static FLASHMEM void InfoFrame(const SidState &, SidCanvas &) {}   // drawn on entry, a page turn and a song change
+
+// Row 22's note that F2 has something to show, with the page while Info shows.
+static FLASHMEM void ShowInfoKey()
+{
+   char text[InfoKeyWidth + 1] = "";
+   const uint16_t pages = (uint16_t)((StilRows + ViewRows - 1) / ViewRows);
+   if (StilRows && View == InfoView && pages > 1)
+   {
+      if (pages < 10) snprintf(text, sizeof text, "F2 info %u/%u", StilPage + 1, pages);
+      else snprintf(text, sizeof text, "F2 %u/%u", StilPage + 1, pages);
+   }
+   else if (StilRows) strcpy(text, "F2 info");
+   Canvas.text(InfoKeyCol, TimedRow, text, 15, InfoKeyWidth);
+}
+
+// F2: the Info view, and in it the next page, the first after the last.
+static FLASHMEM void InfoKey()
+{
+   StilPage = View == InfoView && (StilPage + 1) * ViewRows < StilRows ? StilPage + 1 : 0;
+   SetView(InfoView);
+}
+
 static const SidVisual Views[ViewCount] = {
    {"Lights", VisLights::enter, VisLights::frame},
    {"Roll", VisRoll::enter, VisRoll::frame},
    {"Scope", VisScope::enter, VisScope::frame},
    {"Spectrum", VisSpectrum::enter, VisSpectrum::frame},
    {"Stats", StatsEnter, StatsFrame},
+   {"Info", InfoEnter, InfoFrame},
 };
 
 static FLASHMEM void DrawView() { Views[View].frame(Played, Canvas); }
@@ -1087,6 +1195,7 @@ static FLASHMEM void SetView(uint8_t view)
       snprintf(name, sizeof name, "F%u %s", 1 + 2 * v, Views[v].name);
       col += Canvas.text(col, ViewBarRow, name, v == view ? 1 : 11) + 1;
    }
+   if (TuneLoaded) ShowInfoKey();
 }
 
 // --------------------------------------------------------------- setup
@@ -1177,6 +1286,7 @@ static FLASHMEM void HandleKey(uint8_t code)
          SetView((uint8_t)(code - 0x85));
          break;
       case 0x8C: SetView(StatsView); break;   // F8
+      case 0x89: InfoKey(); break;   // F2
       // Speed, on the menu's SID player's keys.
       case 0x1D: ChangeSpeed(SidSpeed::IncMinor); break;   // CRSR right
       case 0x9D: ChangeSpeed(SidSpeed::DecMinor); break;   // CRSR left

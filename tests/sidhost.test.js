@@ -30,7 +30,8 @@ function harness() {
   harnessPath = path.join(dir, 'harness');
   const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', harnessPath,
     HARNESS_SOURCE, path.join(HOST_DIR, 'SidMachine.cpp'), path.join(HOST_DIR, 'SidSynth.cpp'), path.join(HOST_DIR, 'SidLength.cpp'),
-    path.join(HOST_DIR, 'SidSilence.cpp'), path.join(HOST_DIR, 'SidSongEnd.cpp')], { encoding: 'utf8' });
+    path.join(HOST_DIR, 'SidSilence.cpp'), path.join(HOST_DIR, 'SidSongEnd.cpp'), path.join(HOST_DIR, 'SidStil.cpp'),
+    path.join(HOST_DIR, 'SidCanvas.cpp')], { encoding: 'utf8' });
   assert.equal(built.status, 0, built.stderr);
   return harnessPath;
 }
@@ -1211,6 +1212,50 @@ test('the harness finds a tune\'s lengths by the MD5 of its whole file', { skip 
   const changed = path.join(dir, 'changed.sid');
   fs.writeFileSync(changed, bytes);
   assert.match(spawnSync(harness(), [changed, '--songlengths', db], { encoding: 'utf8' }).stdout, /^# not in the database\r?$/m);
+});
+
+test('STIL: a tune\'s entry and its folder\'s, a song\'s rows at 40 columns, the HVSC path', { skip }, () => {
+  const exe = path.join(dir, 'stil');
+  const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
+    path.join(import.meta.dirname, 'stil_test.cpp'), path.join(HOST_DIR, 'SidStil.cpp'), path.join(HOST_DIR, 'SidCanvas.cpp')],
+    { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const ran = spawnSync(exe, { encoding: 'utf8' });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^PASS: stil/);
+});
+
+test('the harness pages a tune\'s STIL text, found below the HVSC root or by Songlengths.md5\'s path', { skip }, () => {
+  const hvsc = path.join(dir, 'hvsc');
+  const folder = path.join(hvsc, 'MUSICIANS', 'T', 'Tester');
+  fs.mkdirSync(folder, { recursive: true });
+  fs.mkdirSync(path.join(hvsc, 'DOCUMENTS'), { recursive: true });
+  const tune = path.join(folder, 'Tune.sid');
+  fs.copyFileSync(makePsid({ songs: 3 }), tune);
+  const stil = path.join(hvsc, 'DOCUMENTS', 'STIL.txt'), bugs = path.join(hvsc, 'DOCUMENTS', 'BUGlist.txt');
+  fs.writeFileSync(stil, '#####\r\n\r\n/MUSICIANS/T/Tester/\r\nCOMMENT: Folder words.\r\n\r\n/MUSICIANS/T/Tester/Tune.sid\r\n' +
+    'COMMENT: File words.\r\n(#2)\r\n  TITLE: Second song\r\n\r\n/MUSICIANS/U/Other.sid\r\nCOMMENT: Not this.\r\n');
+  fs.writeFileSync(bugs, '# bugs\r\n\r\n/MUSICIANS/T/Tester/Tune.sid\r\n    BUG: Broken.\r\n');
+  const rows1 = '# song 1: 5 rows\n1|File words.\n2|\n2|Folder words.\n3|\n3|BUG: Broken.\n';
+  const rows2 = '# song 2: 7 rows\n0|TITLE: Second song\n1|\n1|File words.\n2|\n2|Folder words.\n3|\n3|BUG: Broken.\n';
+  const inTree = spawnSync(harness(), [tune, '--stil', stil, '--buglist', bugs], { encoding: 'utf8' });
+  assert.equal(inTree.status, 0, inTree.stderr);
+  const out = inTree.stdout.replace(/\r/g, '');
+  assert.match(out, /^# stil path \/MUSICIANS\/T\/Tester\/Tune\.sid \(from below the HVSC root\)$/m);
+  assert.ok(out.includes(rows1) && out.includes(rows2), out);
+  // A renamed copy elsewhere: found by the path Songlengths.md5 gives for its MD5, and not without it.
+  const copy = path.join(dir, 'elsewhere', 'Renamed.sid');
+  fs.mkdirSync(path.dirname(copy), { recursive: true });
+  fs.copyFileSync(tune, copy);
+  const md5 = crypto.createHash('md5').update(fs.readFileSync(tune)).digest('hex');
+  const db = path.join(dir, 'stil-lengths.md5');
+  fs.writeFileSync(db, `[Database]\r\n; /MUSICIANS/T/Tester/Tune.sid\r\n${md5}=0:10 0:20 0:30\r\n`);
+  const byMd5 = spawnSync(harness(), [copy, '--songlengths', db, '--stil', stil, '--buglist', bugs], { encoding: 'utf8' });
+  assert.equal(byMd5.status, 0, byMd5.stderr);
+  const out2 = byMd5.stdout.replace(/\r/g, '');
+  assert.match(out2, /^# stil path \/MUSICIANS\/T\/Tester\/Tune\.sid \(from Songlengths\.md5\)$/m);
+  assert.ok(out2.includes(rows1) && out2.includes(rows2), out2);
+  assert.match(spawnSync(harness(), [copy, '--stil', stil], { encoding: 'utf8' }).stdout, /^# stil: no HVSC path\r?$/m);
 });
 
 test('silence: heard and audible frames from a tune\'s writes', { skip }, () => {

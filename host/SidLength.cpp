@@ -113,6 +113,15 @@ FLASHMEM void SidLengthFinder::begin(const uint8_t md5[16], uint32_t *ms, uint16
    state_ = LineStart;
    col_ = 0;
    found_ = false;
+   pathLen_ = 0;
+   pathOk_ = false;
+}
+
+// The line is another tune's, and so is the path before it.
+FLASHMEM void SidLengthFinder::notOurs()
+{
+   state_ = Skip;
+   pathOk_ = false;
 }
 
 FLASHMEM void SidLengthFinder::store()
@@ -146,6 +155,11 @@ FLASHMEM bool SidLengthFinder::feed(const char *p, size_t n)
       const bool space = c == ' ' || c == '\t' || c == '\r';
       if (c == '\n')
       {
+         if (state_ == Comment)
+         {
+            while (pathLen_ && path_[pathLen_ - 1] == ' ') pathLen_--;
+            path_[pathLen_] = 0;
+         }
          if (state_ >= Minutes) stop();
          else state_ = LineStart;
          continue;
@@ -153,15 +167,27 @@ FLASHMEM bool SidLengthFinder::feed(const char *p, size_t n)
       switch (state_)
       {
          case LineStart:
+            if (c == ';')
+            {
+               state_ = Comment;
+               pathLen_ = 0;
+               pathOk_ = true;
+               break;
+            }
             col_ = 0;
             state_ = Hash;
             [[fallthrough]];
          case Hash:
-            if ((c >= 'A' && c <= 'F' ? (char)(c + 'a' - 'A') : c) != want_[col_]) state_ = Skip;
+            if ((c >= 'A' && c <= 'F' ? (char)(c + 'a' - 'A') : c) != want_[col_]) notOurs();
             else if (++col_ == 32) state_ = Equals;
             break;
+         case Comment:
+            if (c == '\r' || (!pathLen_ && c == ' ')) break;
+            if (pathLen_ < PathMax - 1) path_[pathLen_++] = c;
+            else pathOk_ = false;
+            break;
          case Equals:
-            if (c != '=') { state_ = Skip; break; }
+            if (c != '=') { notOurs(); break; }
             found_ = true;
             state_ = Between;
             break;

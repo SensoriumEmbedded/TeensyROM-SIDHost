@@ -3,9 +3,9 @@
 // Song lengths from HVSC's DOCUMENTS/Songlengths.md5, read as HVSC ships it. Since HVSC #71 the
 // file is only the "new" format: a tune is keyed by the MD5 of the whole .sid file, one line
 // `<32 hex digits>=<length> <length> ...`, a length per song as m:ss with an optional fraction of
-// up to three digits; `;` lines name the tune's path and `[Database]` heads the file. One tune in
-// HVSC #81 has text after its only length, so a line ends at the first character that is not a
-// length, and keeps the lengths before it.
+// up to three digits; a `;` line before it names the tune's HVSC path, and `[Database]` heads the
+// file. One tune in HVSC #81 has text after its only length, so a line ends at the first character
+// that is not a length, and keeps the lengths before it.
 //
 // The MD5 follows RFC 1321's description. Plain C++17: the native tests compile it too.
 #pragma once
@@ -31,6 +31,7 @@ class SidLengthFinder
 {
 public:
    enum : uint16_t { MaxSongs = 256 };   // a PSID's header limit
+   enum : uint8_t { PathMax = 128 };     // HVSC #81's longest path is 94 characters
 
    // Lengths go to ms[0..cap), in milliseconds.
    void begin(const uint8_t md5[16], uint32_t *ms, uint16_t cap);
@@ -40,10 +41,15 @@ public:
    void finish();
    bool found() const { return found_; }
    uint16_t count() const { return count_; }   // the lengths found, songs 1-count
+   // The HVSC path on the `;` line just before the tune's, "" if there is none or it is too long.
+   const char *path() const { return found_ && pathOk_ ? path_ : ""; }
 
 private:
-   enum State : uint8_t { LineStart, Hash, Equals, Skip, Minutes, Seconds, Fraction, Between, Done };
+   enum State : uint8_t { LineStart, Comment, Hash, Equals, Skip, Minutes, Seconds, Fraction, Between, Done };
    char want_[32];
+   char path_[PathMax];
+   uint8_t pathLen_;
+   bool pathOk_;
    uint32_t *ms_;
    uint16_t cap_, count_;
    State state_;
@@ -53,6 +59,7 @@ private:
    uint8_t digits_, fractionDigits_;
    void store();
    void stop();
+   void notOurs();
 };
 
 // "3:55" for 235,594 ms: the seconds rounded down. Out holds 12 characters.

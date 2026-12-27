@@ -38,7 +38,7 @@ FLASHMEM void SidCanvas::put(uint8_t col, uint8_t row, uint8_t code, uint8_t col
 
 // A Windows-1252 byte above 127 as plain letters, since the character set has no accents: HVSC's
 // header strings use that code page. Two letters for a ligature, sharp s or thorn.
-static FLASHMEM const char *plainLetters(uint8_t c)
+FLASHMEM const char *SidCanvas::plainLetters(uint8_t c)
 {
    // $C0-$DF; $E0-$FE are their lowercase forms, which show as the same capitals.
    static const char Accented[32][3] PROGMEM = {

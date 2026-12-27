@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Song lengths (host/SidLength.h): the MD5 against RFC 1321's test suite and fed in pieces, and
-// a tune's line found in a database in HVSC's format however the file is cut into chunks.
+// a tune's line found in a database in HVSC's format however the file is cut into chunks, with the
+// path on the comment line before it.
 // Build: c++ -std=gnu++17 -I host tests/length_test.cpp host/SidLength.cpp
 #undef NDEBUG
 #include <assert.h>
@@ -34,7 +35,7 @@ static void bytesOf(const char *hex, uint8_t d[16])
    }
 }
 
-struct Found { bool found, done; std::vector<uint32_t> ms; };
+struct Found { bool found, done; std::vector<uint32_t> ms; std::string path; };
 
 // The database fed in chunks of `chunk` bytes (0: whole).
 static Found find(const std::string &db, const char *md5, size_t chunk = 0, uint16_t cap = SidLengthFinder::MaxSongs)
@@ -50,7 +51,7 @@ static Found find(const std::string &db, const char *md5, size_t chunk = 0, uint
       done = f.feed(db.data() + at, db.size() - at < chunk ? db.size() - at : chunk);
    if (!done) f.finish();
    ms.resize(f.count());
-   return Found{f.found(), done, ms};
+   return Found{f.found(), done, ms, f.path()};
 }
 
 static const char *const A = "0cc175b9c0f1b6a831c399e269772661", *const B = "900150983cd24fb0d6963f7d28e17f72",
@@ -124,16 +125,17 @@ int main()
    g += std::string(F) + "=0:30 1:2 3:00\r\n";
    g += std::string(G) + "=2:00   3:00.5";
 
-   struct Case { const char *md5; bool found, done; std::vector<uint32_t> ms; };
+   // The path is the comment line's just before the tune's line; after another tune's line, none.
+   struct Case { const char *md5; bool found, done; std::vector<uint32_t> ms; std::string path; };
    const Case cases[] = {
-      { A, true, true, { 77000 } },
-      { B, true, true, { 5500, 62250, 600125, 1123 } },
-      { C, true, true, { 327105 } },
-      { D, true, true, { 60000 } },
-      { E, true, true, {} },
-      { F, true, true, { 30000, 62000, 180000 } },   // "1:2" has a digit of seconds: 1:02
-      { G, true, false, { 120000, 180500 } },    // complete only at the end of the file
-      { Missing, false, false, {} },
+      { A, true, true, { 77000 }, "/" + std::string(A) + "=0:09" },
+      { B, true, true, { 5500, 62250, 600125, 1123 }, "/B.sid" },
+      { C, true, true, { 327105 }, "" },
+      { D, true, true, { 60000 }, "" },
+      { E, true, true, {}, "" },
+      { F, true, true, { 30000, 62000, 180000 }, "" },   // "1:2" has a digit of seconds: 1:02
+      { G, true, false, { 120000, 180500 }, "" },    // complete only at the end of the file
+      { Missing, false, false, {}, "" },
    };
    for (const Case &c : cases)
       for (size_t chunk = 0; chunk <= 41; chunk++)   // every cut of every line, across a line's 32-digit key
@@ -141,7 +143,19 @@ int main()
          const Found f = find(g, c.md5, chunk);
          assert(f.found == c.found && f.done == c.done);
          assert(f.ms == c.ms);
+         assert(f.path == c.path);
       }
+
+   // A path of 127 characters is kept, one of 128 is not; spaces around it are not part of it.
+   {
+      const std::string p127 = "/" + std::string(126, 'p'), p128 = p127 + "q";
+      for (size_t chunk : { (size_t)0, (size_t)1, (size_t)5 })
+      {
+         assert(find("; " + p127 + "\r\n" + std::string(B) + "=0:01\r\n", B, chunk).path == p127);
+         assert(find("; " + p128 + "\r\n" + std::string(B) + "=0:01\r\n", B, chunk).path == "");
+         assert(find(";   /x.sid  \n" + std::string(B) + "=0:01\n", B, chunk).path == "/x.sid");
+      }
+   }
 
    // A stray character between lengths ends the line too.
    assert(find(std::string(B) + "=1:00 x 2:00\n", B).ms == std::vector<uint32_t>({ 60000 }));

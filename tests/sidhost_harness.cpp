@@ -4,7 +4,9 @@
 // output can be checked against siddump's, or every register write with its
 // cycle. Build: c++ -std=gnu++17 -O2 -I host tests/sidhost_harness.cpp
 // host/SidMachine.cpp host/SidSynth.cpp host/SidLength.cpp host/SidSilence.cpp host/SidSongEnd.cpp
+// host/SidStil.cpp host/SidCanvas.cpp
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +19,7 @@
 #include "SidLength.h"
 #include "SidSilence.h"
 #include "SidSongEnd.h"
+#include "SidStil.h"
 
 static void usage()
 {
@@ -53,14 +56,20 @@ static void usage()
       "                a C64 BASIC tune runs only on them\n"
       "  --songlengths <file>  print the tune's MD5 and its songs' lengths from an HVSC Songlengths.md5, read as\n"
       "                the host reads it, then stop (with --silence, go on)\n"
+      "  --stil <file> print each song's rows from an HVSC STIL.txt as the Info view pages them, found by the path\n"
+      "                --songlengths gave, else the tune's path below the folder holding DOCUMENTS, else from its\n"
+      "                MUSICIANS, DEMOS or GAMES folder; then stop (with --silence, go on)\n"
+      "  --buglist <file>  with --stil, the tune's entry from an HVSC BUGlist.txt too\n"
       "  --silence     play -n frames and print where the song is heard and audible, and its silences of a second\n"
       "                or more, by frame, as the host judges them; and where the host would end it, at the length\n"
       "                --songlengths found or the default\n"
       "  --length <ms> the song's length for --silence, in place of --songlengths\n");
 }
 
-// The tune's lengths from the database, which is read in the host's chunks, and song's in lengthMs.
-static bool printLengths(const char *path, const std::vector<uint8_t> &file, const SidHeader &h, uint16_t song, uint32_t &lengthMs)
+// The tune's lengths from the database, which is read in the host's chunks, and song's in lengthMs;
+// the HVSC path the database names for it in hvscPath.
+static bool printLengths(const char *path, const std::vector<uint8_t> &file, const SidHeader &h, uint16_t song, uint32_t &lengthMs,
+                         std::string &hvscPath)
 {
    FILE *db = fopen(path, "rb");
    if (!db) { fprintf(stderr, "cannot open %s\n", path); return false; }
@@ -78,10 +87,81 @@ static bool printLengths(const char *path, const std::vector<uint8_t> &file, con
    if (!done) finder.finish();
    fclose(db);
    lengthMs = song < finder.count() ? ms[song] : 0;
+   hvscPath = finder.path();
    if (!finder.found()) { printf("# not in the database\n"); return true; }
+   printf("# path %s\n", finder.path());
    for (uint16_t s = 0; s < h.songs; s++)
       if (s < finder.count()) printf("# song %u: %lu ms\n", s + 1u, (unsigned long)ms[s]);
       else printf("# song %u: no length\n", s + 1u);
+   return true;
+}
+
+static std::string slashes(const char *p)
+{
+   std::string s = p;
+   for (char &c : s) if (c == '\\') c = '/';
+   return s;
+}
+
+// One file's search in the host's chunks, into the shared buffer from `used`.
+static bool searchStil(const char *file, const char *hvscPath, char *buf, uint16_t &used, bool grouped, SidStilEntry &tune,
+                       SidStilEntry *folder)
+{
+   FILE *f = fopen(file, "rb");
+   if (!f) { fprintf(stderr, "cannot open %s\n", file); return false; }
+   SidStilFinder finder;
+   finder.begin(hvscPath, buf, used, SidStilBytes, grouped);
+   static char chunk[16384];
+   bool done = false;
+   for (size_t n; !done && (n = fread(chunk, 1, sizeof chunk, f)) > 0;) done = finder.feed(chunk, n);
+   fclose(f);
+   tune = finder.tune();
+   if (folder) *folder = finder.folder();
+   used = finder.used();
+   return true;
+}
+
+// Every song's rows from STIL.txt (and BUGlist.txt), as the host finds and pages them.
+static bool printStil(const char *stilFile, const char *bugFile, const char *tunePath, const std::string &lengthsPath, const SidHeader &h)
+{
+   const std::string tune = slashes(tunePath), stil = slashes(stilFile);
+   // The folder holding DOCUMENTS, when the file is in one, as the host's walk up finds it.
+   std::string root;
+   bool haveRoot = false;
+   const size_t slash = stil.rfind('/');
+   if (slash != std::string::npos)
+   {
+      const std::string dir = stil.substr(0, slash);
+      const size_t up = dir.rfind('/');
+      std::string name = dir.substr(up == std::string::npos ? 0 : up + 1);
+      for (char &c : name) c = (char)toupper((unsigned char)c);
+      if (name == "DOCUMENTS") { root = up == std::string::npos ? "" : dir.substr(0, up); haveRoot = true; }
+   }
+   SidStilSource source;
+   const char *hvscPath = sidStilPath(lengthsPath.c_str(), tune.c_str(), haveRoot ? root.c_str() : nullptr, source);
+   if (!hvscPath) { printf("# stil: no HVSC path\n"); return true; }
+   static const char *const From[] = {"", "Songlengths.md5", "below the HVSC root", "its folders"};
+   printf("# stil path %s (from %s)\n", hvscPath, From[source]);
+   static char buf[SidStilBytes];
+   SidStilText t{buf, {}, {}, {}};
+   uint16_t used = 0;
+   if (!searchStil(stilFile, hvscPath, buf, used, true, t.tune, &t.folder)) return false;
+   if (bugFile && !searchStil(bugFile, hvscPath, buf, used, false, t.bug, nullptr)) return false;
+   const auto entry = [](const char *name, const SidStilEntry &e) {
+      if (e.found) printf("# stil %s: %u bytes%s\n", name, e.len, e.cut ? " (cut)" : "");
+      else printf("# stil %s: none\n", name);
+   };
+   entry("tune", t.tune);
+   entry("folder", t.folder);
+   if (bugFile) entry("bug", t.bug);
+   for (uint16_t s = 1; s <= h.songs; s++)
+   {
+      const uint16_t n = sidStilRows(t, s, 0, 0, nullptr);
+      std::vector<SidStilRow> rows(n);
+      sidStilRows(t, s, 0, n, rows.data());
+      printf("# song %u: %u rows\n", s, n);
+      for (const SidStilRow &r : rows) printf("%u|%s\n", r.kind, r.text);
+   }
    return true;
 }
 
@@ -352,7 +432,8 @@ int main(int argc, char **argv)
    bool trace = false, rowsPerFrame = false, rowsSet = false, flatIo = false, fixedReads = false, ioReads = false, zeroRegs = false, fastIdle = true, lazyCia = true, badlines = true, volumePreset = true;
    bool chip8580 = false;
    bool calls = false, callList = false, native = false, blank = false, silence = false;
-   const char *writeCapPath = nullptr, *comparePath = nullptr, *romDir = nullptr, *lengthsPath = nullptr;
+   const char *writeCapPath = nullptr, *comparePath = nullptr, *romDir = nullptr, *lengthsPath = nullptr, *stilPath = nullptr,
+              *bugPath = nullptr;
    long maxGap = -1, maxSpanArg = -1, lengthArg = 0;
    int slotCalls = 1024, slotWrites = 1 << 15;
    for (int i = 1; i < argc; i++)
@@ -388,6 +469,8 @@ int main(int argc, char **argv)
       else if (a == "--compare") comparePath = next();
       else if (a == "--roms") romDir = next();
       else if (a == "--songlengths") lengthsPath = next();
+      else if (a == "--stil") stilPath = next();
+      else if (a == "--buglist") bugPath = next();
       else if (a == "--silence") silence = true;
       else if (a == "--length") lengthArg = atol(next());
       else if (a[0] == '-') { usage(); return 2; }
@@ -420,11 +503,10 @@ int main(int argc, char **argv)
    if (!sidParse(file.data(), (uint32_t)file.size(), h)) { printf("# unsupported: header rejected\n"); return 3; }
    if (song < 0) song = h.startSong - 1;
    uint32_t lengthMs = (uint32_t)lengthArg;   // the song's, 0 for none
-   if (lengthsPath)
-   {
-      if (!printLengths(lengthsPath, file, h, (uint16_t)song, lengthMs)) return 1;
-      if (!silence) return 0;
-   }
+   std::string hvscPath;
+   if (lengthsPath && !printLengths(lengthsPath, file, h, (uint16_t)song, lengthMs, hvscPath)) return 1;
+   if (stilPath && !printStil(stilPath, bugPath, path, hvscPath, h)) return 1;
+   if ((lengthsPath || stilPath) && !silence) return 0;
    if (h.basic && !romDir) { printf("# unsupported: C64 BASIC tune without --roms\n"); return 3; }
    if (song >= h.songs) { printf("# no such song\n"); return 2; }
    const bool ntsc = clock ? clock == 2 : h.clock == 2;

@@ -58,6 +58,8 @@ public:
    void sent(const SidSpan *spans, size_t n);
 
    static uint8_t screenCode(char c);
+   // A byte above 127 as text() shows it: one or two plain letters, or "?".
+   static const char *plainLetters(uint8_t c);
 
 private:
    SidCanvasMem m_{};
