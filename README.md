@@ -195,7 +195,7 @@ carries that commit's bus timing.
 
 ```
 set TR_CORE=C:\path\to\TeensyROM
-npm run build:host -- --out C:/tr-build/sidhost-fw     # writes the .TRH
+npm run build:host -- --out C:/tr-build/sidhost-fw     # writes SIDHost_<version>.TRH
 npm run build:stub                                      # only after changing stub/
 npm test                                                # native harness tests
 ```
