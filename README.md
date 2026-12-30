@@ -28,10 +28,10 @@ still being built, and some tunes play wrong or not at all. Check the lists belo
   collection, and against bus captures from a real C64.
 * RSID tunes, on your machine's own KERNAL and BASIC.
 * C64 BASIC tunes, run by your machine's own BASIC.
-* Badline timing: the emulated C64 loses the cycles a real one's screen takes from its
-  CPU, so a tune that times its writes with the CPU plays as on a C64. A tune in your
-  machine's standard, at its own speed, is kept in step with your machine's screen, so
-  the screen does not delay its writes a second time.
+* Badline and sprite timing: the emulated C64 loses the cycles a real one's screen and
+  sprites take from its CPU, so a tune that times its writes with the CPU plays as on a
+  C64. A tune in your machine's standard, at its own speed, is kept in step with your
+  machine's screen, so the screen does not delay its writes a second time.
 * Five views, the built-in player's keys, voice muting and speed control.
 * Song lengths from HVSC's song length file: each song plays its length, then the next
   starts. `R` repeats a song or the whole tune.
@@ -42,9 +42,6 @@ still being built, and some tunes play wrong or not at all. Check the lists belo
 
 Roughly in the order they will come:
 
-* **The last silent tune.** Today one RSID tune plays nothing: Muddy_Racers_intro times
-  its samples by the cycles the C64's sprites take from the CPU, which the emulated C64
-  does not take yet.
 * **Sample tunes.** Today the busiest, such as sample players that play through the C64's
   NMI, are more than the TeensyROM can emulate in real time: they stutter, and a short
   key tap can be missed (hold the key a moment longer). Planned: more of them in real
