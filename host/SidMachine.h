@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //
 // The C64 a SID tune plays in, emulated: a cycle-stepped 6510 (m6502.h), two
-// CIAs (m6526.h), the VIC-II's raster counter, raster interrupt and badlines, the
-// memory banking, and a SID that records every register write with its cycle. The
+// CIAs (m6526.h), the VIC-II's raster counter, raster interrupt, badlines and
+// sprite fetches, the memory banking, and a SID that records every register write with its cycle. The
 // recorded writes are what the host replays to the real SID chip by DMA, and
 // the register image is what the visualizer reads.
 //
@@ -129,6 +129,9 @@ public:
    // The VIC's badlines hold the 6510 as on a C64 (see tick). Off, the CPU never waits for the
    // VIC, as siddump's does not. Set it before start().
    bool badlines = true;
+   // The VIC's sprite fetches hold the 6510 as badlines do (see spriteEvent). Off, sprites take no
+   // cycles from the CPU. Set it before start().
+   bool spriteDma = true;
    // A song starts with each chip's volume at 15, as libsidplayfp's reset leaves it: HVSC checks its
    // rips there, and some never set the volume. Off, the chips start at 0, as a reset and siddump
    // leave them. Set it before start().
@@ -139,6 +142,20 @@ public:
    // The driver's marker stores go into the write buffer too, as writes to DRIVER_MARKER,
    // so a trace splits into play calls the way a capture of a real C64 does.
    bool recordMarker = false;
+
+   // The VIC's sprite DMA (see spriteEvent), public for its test: MC and MCBASE per sprite, and a bit
+   // per sprite for DMA on, the Y-expansion flip-flop, a $D017 bit cleared in cycle 15 (rule 7a), and
+   // fetching on the line of the last check.
+   struct Sprites
+   {
+      uint8_t mc[8], mcbase[8];
+      uint8_t dma, ff, crunch, fetch;
+   };
+   static void spriteMcbase(Sprites &s);
+   static void spriteCheck(Sprites &s, const uint8_t *vic, uint8_t rasterLow);
+   static void spriteFetch(Sprites &s, uint8_t d017);
+   // The BA-low cycles of the sprites in fetch: bit r is the r-th cycle from the check's.
+   static uint32_t spriteWindows(uint8_t fetch);
 
 private:
    static uint8_t portIn(void *user);
@@ -170,7 +187,17 @@ private:
    void loopVisit(bool quiet);
    void loopReadUntil(uint32_t until) { if ((int32_t)(until - loop_.ioUntil) < 0) loop_.ioUntil = until; }
    void skipCycles(uint32_t cycles);
+   void vicEvent();
+   void vicLineStart();
    void vicBadline();
+   void vicSprites(uint8_t reg, uint8_t old);
+   void spriteEvent();
+   void spriteTail();
+   bool spriteMatchLine() const;
+   uint16_t nextVicEvent() const;
+   bool spritesArmed() const { return spriteDma && (vic_[0x15] | sprites_.dma | sprites_.fetch) != 0; }
+   uint32_t spriteMatchIn() const;
+   uint32_t spriteFree(uint32_t limit) const;
    bool baWindow(uint32_t after, int32_t &start, uint32_t &end) const;
    uint32_t baFree(uint32_t limit) const;
    uint32_t stallSpan(uint32_t limit);
@@ -210,7 +237,10 @@ private:
    uint8_t vicIrq_ = 0;          // $D019 latch bits
    bool presetDue_ = false;      // the first runFrame writes volumePreset's volumes
    bool denLatch_ = false;       // the screen was on in some cycle of line $30: this frame has badlines
-   bool baLine_ = false;         // this line is a badline
+   bool baLine_ = false;         // this line has BA-low cycles: a badline's, or sprite fetches'
+   uint32_t ba_[3]{};            // this line's BA-low cycles: bit n is lineCycle_ n
+   uint16_t vicNext_ = PAL_CYCLES_PER_LINE;   // tick() calls vicEvent() when lineCycle_ reaches it
+   Sprites sprites_{};
 
    uint8_t sid_[0x20]{};
    SidSynth synth_{};            // SID 1's oscillators and envelopes, for OSC3 and ENV3

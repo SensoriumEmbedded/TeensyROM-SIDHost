@@ -893,6 +893,117 @@ test('a badline stall is skipped, and the loop skip loses little to each badline
   assert.ok(lost <= badlines * 19, `${lost} more cycles ticked with badlines`);
 });
 
+test("sprite fetches hold the CPU in their cycles, on the lines the VIC's DMA rules give, and the skips keep every write in place", { skip }, () => {
+  harness();
+  const lo = (a) => a & 0xFF, hi = (a) => a >> 8;
+  const range = (a, b) => Array.from({ length: b - a }, (_, i) => a + i);
+  // The badline test's store loop: 15 cycles, nothing else running. The screen is off unless d011
+  // says otherwise; sprites are fetched either way.
+  const loop = (top) => [0xE6, 0xFB, 0xA5, 0xFB, 0x8D, 0x00, 0xD4, 0x4C, lo(top), hi(top)];
+  // Or a chain of STA $D400, a write every 4 cycles: a held CPU resumes with the read it was held on,
+  // so its first write after a stall comes 2 to 4 cycles after the last BA-low cycle, and 2 where
+  // the stall caught the STA's last read.
+  const chain = (top) => [...Array(40).fill([0x8D, 0x00, 0xD4]).flat(), 0x4C, lo(top), hi(top)];
+  const fixture = ({ sprites, y, d011 = 0x0B, d017 = 0, write = null, body = loop }) => ciaFixture([
+    0xA9, d011, 0x8D, 0x11, 0xD0, ...sprites.flatMap((n) => [0xA9, y, 0x8D, 1 + 2 * n, 0xD0]),
+    0xA9, d017, 0x8D, 0x17, 0xD0, 0xA9, sprites.reduce((m, n) => m | (1 << n), 0), 0x8D, 0x15, 0xD0],
+  // With write: wait for that line, then about 21 cycles (well past cycle 15, well before 55), store
+  // the value in the VIC register, then the loop.
+  (spin, top) => write === null ? body(top) : [0xAD, 0x12, 0xD0, 0xC9, write.line, 0xD0, 0xF9, 0xA2, 0x04, 0xCA, 0xD0, 0xFD,
+    0xA9, write.value, 0x8D, write.reg, 0xD0, ...loop(top + 17)]);
+  const gaps = (file, args) => {
+    const t = traceOf(file, ['-n', '4', ...args]);
+    assert.equal(t.status, 0, t.stderr);
+    const w = t.writes.filter((x) => x[1] === 0xD400);
+    return w.slice(1).map((x, i) => ({ from: w[i][0], to: x[0], gap: x[0] - w[i][0] }));
+  };
+  // The cycles BA is low in, and those of them the VIC holds the bus in, as offsets from a frame's
+  // start (cycle n is offset n - 1 from its line's start): sprite n's five from cycle cpl - 8 + 2n of
+  // each line it fetches on, the last two its fetches; a badline's from 12 to 54, from 15 the VIC's.
+  const expect = ({ sprites, groups, ntsc, badlines }) => {
+    const cpl = ntsc ? 65 : 63, ba = new Set(), held = new Set();
+    for (const g of groups) for (const n of sprites) for (let r = 0; r < 5; r++) {
+      const c = g * cpl + cpl - 9 + 2 * n + r;
+      ba.add(c);
+      if (r >= 3) held.add(c);
+    }
+    for (const l of badlines ?? []) for (let c = 11; c < 54; c++) { ba.add(l * cpl + c); if (c >= 14) held.add(l * cpl + c); }
+    return { ba, held };
+  };
+  const checkFrames = (name, g, frames, { ba, held }, ntsc) => {
+    const frame = ntsc ? 65 * 263 : 63 * 312;
+    for (const f of frames) {
+      const start = f * frame, long = g.filter((x) => x.from >= start && x.from < start + frame && x.gap !== 15);
+      // Every stall is in BA-low cycles, every cycle the VIC holds the bus in is in a stall, and the
+      // CPU loses at least those and at most the BA-low ones (it may still write in the rest).
+      for (const x of long) assert.ok(range(x.from + 1, x.to).some((c) => ba.has(c - start)), `${name}: frame ${f}: a stall at ${x.from - start} off the VIC's cycles`);
+      // No write lands in a cycle the VIC holds the bus in.
+      const inFrame = g.filter((x) => x.to >= start && x.to < start + frame).map((x) => x.to - start);
+      for (const c of inFrame) assert.ok(!held.has(c), `${name}: frame ${f}: a write at ${c}, a cycle the VIC holds`);
+      for (const c of held) assert.ok(long.some((x) => x.from < start + c && start + c < x.to), `${name}: frame ${f}: offset ${c} not held`);
+      const lost = long.reduce((a, x) => a + x.gap - 15, 0);
+      assert.ok(lost >= held.size && lost <= ba.size, `${name}: frame ${f}: ${lost} cycles lost, ${held.size}-${ba.size} expected`);
+    }
+  };
+  const ys3 = range(0x30, 0xF8).filter((l) => (l & 7) === 3);
+  const cases = [
+    { name: 'sprite 0', sprites: [0], y: 100, groups: range(100, 121) },
+    { name: 'sprite 7, fetched on the next line', sprites: [7], y: 100, groups: range(100, 121) },
+    { name: 'all eight', sprites: [0, 1, 2, 3, 4, 5, 6, 7], y: 100, groups: range(100, 121) },
+    { name: 'sprites 0 and 2', sprites: [0, 2], y: 100, groups: range(100, 121) },
+    { name: 'sprites 0 and 3', sprites: [0, 3], y: 100, groups: range(100, 121) },
+    { name: 'sprite 1 Y-expanded', sprites: [1], y: 100, d017: 0x02, groups: range(100, 142) },
+    { name: 'sprite 0 at Y 20, met twice a PAL frame', sprites: [0], y: 20, groups: [...range(20, 41), ...range(276, 297)] },
+    { name: 'NTSC, all eight', sprites: [0, 1, 2, 3, 4, 5, 6, 7], y: 100, groups: range(100, 121), ntsc: true },
+    { name: 'NTSC, sprites 2 and 3 across the line end', sprites: [2, 3], y: 100, groups: range(100, 121), ntsc: true },
+    { name: 'sprite 0 on badlines', sprites: [0], y: 0x3A, groups: range(0x3A, 0x4F), d011: 0x1B, badlines: ys3 },
+  ];
+  const stallEnds = (name, g, { ba }, ntsc) => {
+    const frame = ntsc ? 65 * 263 : 63 * 312, ends = new Set();
+    for (const x of g.filter((x) => x.gap > 7 && x.from >= frame)) {
+      let b = x.to - 1;
+      while (b > x.from && !ba.has(b % frame)) b--;
+      assert.ok(b > x.from, `${name}: a gap at ${x.from % frame} with no BA-low cycle`);
+      ends.add(x.to - b);
+    }
+    assert.ok([...ends].every((d) => d >= 2 && d <= 7), `${name}: writes ${[...ends]} cycles after BA rose`);
+    assert.ok(ends.has(2), `${name}: no write 2 cycles after BA rose (${[...ends]})`);
+  };
+  for (const c of cases) {
+    const file = fixture(c), args = c.ntsc ? ['--ntsc'] : [];
+    stallEnds(c.name, gaps(fixture({ ...c, body: chain }), args), expect(c), c.ntsc);
+    const g = gaps(file, args);
+    checkFrames(c.name, g, [1, 2], expect(c), c.ntsc);
+    checkFrames(`${c.name}, no sprite DMA`, gaps(file, [...args, '--no-sprite-dma']), [1, 2], expect({ ...c, groups: [] }), c.ntsc);
+    for (const more of [['--no-fast-idle'], ['--no-lazy-cia']]) assert.deepEqual(gaps(file, [...args, ...more]), g, `${c.name} ${more}`);
+  }
+  // $D015 cleared in line 110 of the first frame: the fetches run on to line 120, and none follow.
+  const cleared = gaps(fixture({ sprites: [0, 5], y: 100, write: { line: 110, reg: 0x15, value: 0 } }), []);
+  checkFrames('$D015 cleared', cleared.filter((x) => x.from >= 111 * 63), [0], expect({ sprites: [0, 5], groups: range(111, 121) }));
+  checkFrames('$D015 cleared', cleared, [1, 2], expect({ sprites: [], groups: [] }));
+  // $D017 cleared in line 111 of the first frame, the second line of a Y-expanded row (flip-flop
+  // clear): clearing sets it, so row 5 is fetched on lines 110-111 and rows 6-20 on lines 112-126.
+  // The frames after are plain: 21 lines.
+  const unexpanded = gaps(fixture({ sprites: [1], y: 100, d017: 0x02, write: { line: 111, reg: 0x17, value: 0 } }), []);
+  checkFrames('$D017 cleared', unexpanded.filter((x) => x.from >= 112 * 63), [0], expect({ sprites: [1], groups: range(112, 127) }));
+  checkFrames('$D017 cleared', unexpanded, [1, 2], expect({ sprites: [1], groups: range(100, 121) }));
+  // Sprite 0 turning on in line 105 below sprite 2, which has fetched since line 100: a skip that starts
+  // before the check stops at sprite 0's window, the earlier of the two. The main loop is steady, so the
+  // loop skip covers it, and a CIA interrupt writes $D400: a skip that ran through a stall would move
+  // the writes after it.
+  for (let period = 997; period <= 1003; period++) {
+    const latch = period - 1;
+    const below = ciaFixture([0xA9, 0x0B, 0x8D, 0x11, 0xD0, 0xA9, 100, 0x8D, 0x05, 0xD0, 0xA9, 105, 0x8D, 0x01, 0xD0,
+      0xA9, 0x05, 0x8D, 0x15, 0xD0, 0xA9, lo(latch), 0x8D, 0x04, 0xDC, 0xA9, hi(latch), 0x8D, 0x05, 0xDC,
+      0xA9, 0x11, 0x8D, 0x0E, 0xDC, 0xA9, 0x81, 0x8D, 0x0D, 0xDC, 0x58],
+    () => [0xA9, 0x00, 0x85, 0xFD, 0xF0, 0xFA],
+    { irq: [0x48, 0xEE, 0x0D, 0xDC, 0xE6, 0xFC, 0xA5, 0xFC, 0x8D, 0x00, 0xD4, 0x68, 0x40] });
+    const t = idleTrace(below, []);
+    assert.ok(t.skipped > 0, `sprite 0 below sprite 2, period ${period}: nothing skipped`);
+    assert.deepEqual(idleTrace(below, ['--no-fast-idle']).writes, t.writes, `sprite 0 below sprite 2, period ${period}: no skip`);
+  }
+});
+
 test('a CIA left untouched while it only counts gives the trace of one ticked every cycle', { skip }, () => {
   harness();
   const lo = (a) => a & 0xFF, hi = (a) => a >> 8;
@@ -1036,6 +1147,16 @@ test('headers the format description says to reject are rejected', { skip }, () 
   const rsid = run(makePsid({ magic: 'RSID' }), ['-n', '1']); // RSID with a header load address, play address and speed bits
   assert.equal(rsid.status, 3);
   assert.match(rsid.notes[0], /header rejected/);
+});
+
+test('the VIC\'s sprite DMA rules: 21 lines, 42 expanded, rule 7a, and the BA windows', { skip }, () => {
+  const exe = path.join(dir, 'sprites');
+  const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
+    path.join(import.meta.dirname, 'sprite_test.cpp'), path.join(HOST_DIR, 'SidMachine.cpp'), path.join(HOST_DIR, 'SidSynth.cpp')], { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const ran = spawnSync(exe, { encoding: 'utf8' });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^PASS: sprites/);
 });
 
 test('the text canvas sends what changed, row by row', { skip }, () => {

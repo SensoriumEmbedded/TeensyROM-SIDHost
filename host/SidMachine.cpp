@@ -296,6 +296,10 @@ FLASHMEM void SidMachine::begin(uint8_t song0)
    rasterCmp_ = 0;
    vicIrq_ = 0;
    denLatch_ = baLine_ = false;
+   ba_[0] = ba_[1] = ba_[2] = 0;
+   sprites_ = Sprites{};
+   sprites_.ff = 0xFF;   // rule 1: a flip-flop stays set while its $D017 bit is clear
+   vicNext_ = (uint16_t)cyclesPerLine_;
    cycle_ = 0;
    synth_.reset(0, 1 << 2);   // OSC3 and ENV3 show voice 3 alone
    synth_.chip = sidChip;
@@ -568,9 +572,11 @@ SID_HOT void SidMachine::ioWrite(uint16_t a, uint8_t v)
          return;
       }
       if (vic_[reg] != v) loop_.dirty = true;
+      const uint8_t old = vic_[reg];
       vic_[reg] = v;
       if (reg == 0x11 || reg == 0x12) rasterCmp_ = (uint16_t)(vic_[0x12] | ((vic_[0x11] & 0x80) << 1));
       if (reg == 0x11) vicBadline();
+      else if (reg == 0x15 || reg == 0x17 || (reg < 0x10 && (reg & 1))) vicSprites(reg, old);
       return;
    }
    if (a < 0xD800)
@@ -622,8 +628,10 @@ SID_HOT void SidMachine::ioWrite(uint16_t a, uint8_t v)
 // 6510 still drives the bus: screen-on captures of digi players whose NMI handler acknowledges with
 // INC $DD0D play on when that read is held there, so the CIA's flags wait for the read that
 // completes. From cycle 15 the VIC holds the bus. The emulated line starts at cycle 1, where the
-// raster interrupt latches, so cycle n is lineCycle_ n - 1.
-static constexpr uint16_t BaFrom = 11, BaCycles = 43, AecFrom = 14;
+// raster interrupt latches, so cycle n is lineCycle_ n - 1. ba_ holds a line's BA-low cycles, a
+// badline's and the sprite fetches' (see spriteEvent).
+static constexpr uint16_t BaFrom = 11, BaCycles = 43;
+static constexpr uint32_t BadBits0 = ~0u << BaFrom, BadBits1 = (1u << (BaFrom + BaCycles - 32)) - 1;
 
 SID_HOT void SidMachine::tick()
 {
@@ -631,8 +639,9 @@ SID_HOT void SidMachine::tick()
    const uint16_t addr = M6502_GET_ADDR(pins_);
    const bool rw = pins_ & M6502_RW;
    ciaSel_ = 0;
-   // Laid out for the common cycle, off a badline, so it does not branch around the held path.
-   const bool ba = __builtin_expect(baLine_, 0) && (uint16_t)(lineCycle_ - BaFrom) < BaCycles;
+   // Laid out for the common cycle, on a line with no BA-low cycle, so it does not branch around the
+   // held path.
+   const bool ba = __builtin_expect(baLine_, 0) && ((ba_[lineCycle_ >> 5] >> (lineCycle_ & 31)) & 1);
    if (ba && rw) {}
    else if (addr < 2)
    {
@@ -678,15 +687,8 @@ SID_HOT void SidMachine::tick()
       loopReadUntil(cycle_);   // a skipped iteration would leave its reads out of the log
    }
 
-   // VIC: the raster counter, its interrupt and the badlines.
-   if (++lineCycle_ >= cyclesPerLine_)
-   {
-      lineCycle_ = 0;
-      if (++line_ >= linesPerFrame_) line_ = 0;
-      if (line_ == rasterCmp_) { vicIrq_ |= 1; loop_.dirty = true; }
-      if (line_ == 0xF8) denLatch_ = false;
-      vicBadline();
-   }
+   // VIC: the raster counter, its interrupt, the badlines and the sprite fetches.
+   if (++lineCycle_ >= vicNext_) vicEvent();
 
    const bool irq = lazy_[0].irq || (vicIrq_ & vic_[0x1A] & 0x0F);
    const bool nmi = lazy_[1].irq;
@@ -696,12 +698,253 @@ SID_HOT void SidMachine::tick()
    cycle_++;
 }
 
+// The line's end, or a sprite event in it (see spriteEvent).
+void SidMachine::vicEvent()
+{
+   if (lineCycle_ >= cyclesPerLine_) vicLineStart();
+   else spriteEvent();
+   vicNext_ = nextVicEvent();
+}
+
+// The cycles from the sprite check (lineCycle_ cpl - SprTail) to the line's end; the fetch windows
+// that start there end in the next line's first cycles.
+static constexpr uint16_t SprTail = 9;
+
+void SidMachine::vicLineStart()
+{
+   lineCycle_ = 0;
+   if (++line_ >= linesPerFrame_) line_ = 0;
+   if (line_ == rasterCmp_) { vicIrq_ |= 1; loop_.dirty = true; }
+   if (line_ == 0xF8) denLatch_ = false;
+   ba_[0] = sprites_.fetch ? spriteWindows(sprites_.fetch) >> SprTail : 0;
+   ba_[1] = ba_[2] = 0;
+   sprites_.fetch = 0;
+   vicBadline();
+}
+
 // At a line's start or a $D011 write: whether this line is a badline. The VIC looks at the screen-on
 // bit in line $30 only; a frame that had it then keeps its badlines to line $F7.
 void SidMachine::vicBadline()
 {
    if (line_ == 0x30 && (vic_[0x11] & 0x10)) denLatch_ = true;
-   baLine_ = badlines && denLatch_ && line_ >= 0x30 && line_ < 0xF8 && (line_ & 7) == (vic_[0x11] & 7);
+   if (badlines && denLatch_ && line_ >= 0x30 && line_ < 0xF8 && (line_ & 7) == (vic_[0x11] & 7)) { ba_[0] |= BadBits0; ba_[1] |= BadBits1; }
+   else { ba_[0] &= ~BadBits0; ba_[1] &= ~BadBits1; }
+   baLine_ = (ba_[0] | ba_[1] | ba_[2]) != 0;
+}
+
+// ------------------------------------------------------------------ sprites
+//
+// The VIC fetches an enabled sprite's data on every line it covers and holds the 6510 for it as on
+// a badline: sprite n's fetches take cycle cpl - 5 + 2n and the next (on the 6569, 58-59 for sprite
+// 0 up to 62-63 for sprite 2, then 1-2 for sprite 3 up to 9-10 for sprite 7 on the next line), and
+// BA falls three cycles before them, so each takes up to five of the CPU's cycles and sprites
+// fetched in a row share their lead. Which sprites fetch follows the VIC's DMA rules (C. Bauer, "The
+// MOS 6567/6569 video controller (VIC-II)", 3.8.1): in cycles 55 and 56 a sprite whose $D015 bit is
+// set and whose Y equals the raster's low byte turns DMA on, MCBASE 0 and its flip-flop set (rule
+// 2); in cycle 56 an expanded sprite's flip-flop toggles (3); the fetches step MC three past MCBASE
+// (4, 5); in cycle 16 MCBASE takes MC where the flip-flop is set, and DMA ends at 63 (7), so a
+// sprite fetches on 21 lines, 42 expanded. The article gives these cycles for the 6569 only; the
+// 6567R8's are taken at the same place before its sprite fetches, which come two cycles later. No
+// rule looks at the screen-on bit or the border. An event at cycle k runs when lineCycle_ reaches
+// k - 1, before that cycle's access: the VIC's half of a cycle comes before the CPU's.
+static constexpr uint16_t SprMcbaseAt = 15;   // cycle 16
+
+FLASHMEM uint32_t SidMachine::spriteWindows(uint8_t fetch)
+{
+   uint32_t bits = 0;
+   for (uint8_t m = fetch; m; m &= (uint8_t)(m - 1)) bits |= 0x1Fu << (2 * __builtin_ctz(m));
+   return bits;
+}
+
+// Cycle 16: rule 7, or 7a's MCBASE for a $D017 bit cleared in cycle 15.
+FLASHMEM void SidMachine::spriteMcbase(Sprites &s)
+{
+   for (uint8_t m = s.dma; m; m &= (uint8_t)(m - 1))
+   {
+      const int n = __builtin_ctz(m);
+      const uint8_t bit = (uint8_t)(1 << n);
+      if (s.crunch & bit) s.mcbase[n] = (uint8_t)((0x2A & (s.mcbase[n] & s.mc[n])) | (0x15 & (s.mcbase[n] | s.mc[n])));
+      else if (s.ff & bit) s.mcbase[n] = s.mc[n];
+      if (s.mcbase[n] == 63) s.dma &= (uint8_t)~bit;
+   }
+   s.crunch = 0;
+}
+
+// Cycles 55 and 56: rule 2.
+FLASHMEM void SidMachine::spriteCheck(Sprites &s, const uint8_t *vic, uint8_t rasterLow)
+{
+   uint8_t on = 0;
+   for (uint8_t m = (uint8_t)(vic[0x15] & ~s.dma); m; m &= (uint8_t)(m - 1))
+   {
+      const int n = __builtin_ctz(m);
+      if (vic[1 + 2 * n] != rasterLow) continue;
+      on |= (uint8_t)(1 << n);
+      s.mcbase[n] = 0;
+   }
+   s.dma |= on;
+   s.ff |= on;
+}
+
+// Cycle 56 on: rule 3, and the line's fetches (rules 4 and 5).
+FLASHMEM void SidMachine::spriteFetch(Sprites &s, uint8_t d017)
+{
+   s.ff ^= (uint8_t)(s.dma & d017);
+   for (uint8_t m = s.dma; m; m &= (uint8_t)(m - 1))
+   {
+      const int n = __builtin_ctz(m);
+      s.mc[n] = (uint8_t)((s.mcbase[n] + 3) & 63);
+   }
+   s.fetch = s.dma;
+}
+
+// The fetch windows from the check to the line's end, of the sprites with DMA on. Set from cycle 16:
+// no sprite's DMA ends between it and the check, and one the check turns on adds its own there.
+FLASHMEM void SidMachine::spriteTail()
+{
+   if (!sprites_.dma) return;
+   const uint16_t check = (uint16_t)(cyclesPerLine_ - SprTail);
+   const uint32_t tail = spriteWindows(sprites_.dma) & ((1u << SprTail) - 1), at = check & 31u;
+   ba_[check >> 5] |= tail << at;
+   if (at + SprTail > 32) ba_[(check >> 5) + 1] |= tail >> (32 - at);
+   baLine_ = true;
+}
+
+FLASHMEM void SidMachine::spriteEvent()
+{
+   const uint16_t check = (uint16_t)(cyclesPerLine_ - SprTail);
+   if (lineCycle_ == SprMcbaseAt) { spriteMcbase(sprites_); spriteTail(); return; }
+   if (lineCycle_ != check && lineCycle_ != check + 1) return;
+   spriteCheck(sprites_, vic_, (uint8_t)line_);
+   if (lineCycle_ == check + 1) spriteFetch(sprites_, vic_[0x17]);
+   spriteTail();
+}
+
+// A write to $D015, $D017 or a sprite's Y.
+FLASHMEM void SidMachine::vicSprites(uint8_t reg, uint8_t old)
+{
+   if (!spriteDma) return;
+   if (reg == 0x17)
+   {
+      const uint8_t cleared = (uint8_t)(old & ~vic_[0x17]);
+      if (lineCycle_ == SprMcbaseAt - 1) sprites_.crunch |= (uint8_t)(cleared & ~sprites_.ff & sprites_.dma);
+      sprites_.ff |= cleared;
+   }
+   vicNext_ = nextVicEvent();
+}
+
+// Whether the check finds a sprite to turn on in this line, with the registers as they are.
+bool SidMachine::spriteMatchLine() const
+{
+   for (uint8_t m = (uint8_t)(vic_[0x15] & ~sprites_.dma); m; m &= (uint8_t)(m - 1))
+      if (vic_[1 + 2 * __builtin_ctz(m)] == (uint8_t)line_) return true;
+   return false;
+}
+
+// The lineCycle_ of the next VIC event in this line, or its end. The checks run only in a line where
+// one can turn a sprite on (a register write works this out again), the fetch step only with DMA on.
+uint16_t SidMachine::nextVicEvent() const
+{
+   if (spriteDma)
+   {
+      const uint16_t check = (uint16_t)(cyclesPerLine_ - SprTail);
+      if (sprites_.dma && lineCycle_ < SprMcbaseAt) return SprMcbaseAt;
+      if (lineCycle_ <= check)
+      {
+         if (spriteMatchLine()) return lineCycle_ < check ? check : (uint16_t)(check + 1);
+         if (sprites_.dma) return (uint16_t)(check + 1);
+      }
+   }
+   return (uint16_t)cyclesPerLine_;
+}
+
+// The first line from 'from' (counted from this frame's start, so it may be in the next frame) whose
+// low byte is y.
+static uint32_t lineFor(uint32_t from, uint8_t y, uint32_t lines)
+{
+   const uint32_t f = from % lines, at = f <= y ? y : (y + 256u < lines && f <= y + 256u) ? y + 256u : y + lines;
+   return from - f + at;
+}
+
+// With no sprite's DMA on: the cycles from this one to the next check that turns one on, ~0 if none
+// can. The check runs as lineCycle_ reaches cpl - SprTail.
+FLASHMEM uint32_t SidMachine::spriteMatchIn() const
+{
+   const uint32_t check = cyclesPerLine_ - SprTail, from = line_ + (lineCycle_ < check ? 0u : 1u);
+   uint32_t best = ~0u;
+   for (uint8_t m = vic_[0x15]; m; m &= (uint8_t)(m - 1))
+   {
+      const uint32_t at = lineFor(from, vic_[1 + 2 * __builtin_ctz(m)], linesPerFrame_);
+      if (at < best) best = at;
+   }
+   return best == ~0u ? best : (best - line_) * cyclesPerLine_ + check - lineCycle_;
+}
+
+// The first set bit of ba_ from bit c, or -1.
+static int firstBa(const uint32_t *ba, uint32_t c)
+{
+   for (uint32_t i = c >> 5; i < 3; i++)
+   {
+      const uint32_t w = i == (c >> 5) ? ba[i] & (~0u << (c & 31)) : ba[i];
+      if (w) return (int)((i << 5) + (uint32_t)__builtin_ctz(w));
+   }
+   return -1;
+}
+
+// The cycles from this one, at most limit, before the first one a sprite fetch holds BA low in.
+// Followed on a copy of the sprites' state, line by line while one's DMA is on, else to the next
+// line whose low byte is an enabled sprite's Y: in a skip no register changes.
+FLASHMEM uint32_t SidMachine::spriteFree(uint32_t limit) const
+{
+   const uint32_t cpl = cyclesPerLine_, check = cpl - SprTail, c = lineCycle_;
+   const int first = firstBa(ba_, c);
+   // Before the check, a window it turns on can come before the tail windows already set.
+   if (first >= 0 && (c >= check || (uint32_t)first < check)) return (uint32_t)first - c < limit ? (uint32_t)first - c : limit;
+   Sprites s = sprites_;
+   uint32_t line = line_;
+   int32_t base = -(int32_t)c;   // the offset of 'line''s cycle 0 from this cycle
+   for (bool later = false;; later = true)
+   {
+      if (later)
+      {
+         if (!s.dma)
+         {
+            uint32_t next = ~0u;
+            for (uint8_t m = vic_[0x15]; m; m &= (uint8_t)(m - 1))
+            {
+               const uint32_t at = lineFor(line, vic_[1 + 2 * __builtin_ctz(m)], linesPerFrame_);
+               if (at < next) next = at;
+            }
+            if (next == ~0u) return limit;
+            base += (int32_t)((next - line) * cpl);
+            line = next;
+            if (base >= (int32_t)limit) return limit;
+         }
+         spriteMcbase(s);
+         spriteCheck(s, vic_, (uint8_t)(line % linesPerFrame_));
+         spriteFetch(s, vic_[0x17]);
+      }
+      else if (c <= check)
+      {
+         if (c < SprMcbaseAt) spriteMcbase(s);
+         spriteCheck(s, vic_, (uint8_t)line);
+         spriteFetch(s, vic_[0x17]);
+      }
+      if (s.fetch)
+      {
+         // The group's windows that are still to come, from bit r on: base + check + r >= 0.
+         uint32_t windows = spriteWindows(s.fetch);
+         const int32_t from = -(base + (int32_t)check);
+         if (from > 0) windows = from < 32 ? windows & (~0u << from) : 0;
+         if (windows)
+         {
+            const uint32_t at = (uint32_t)(base + (int32_t)check) + (uint32_t)__builtin_ctz(windows);
+            return at < limit ? at : limit;
+         }
+      }
+      base += (int32_t)cpl;
+      line++;
+      if (base >= (int32_t)limit) return limit;
+   }
 }
 
 // ------------------------------------------------------------------ idle fast-forward
@@ -905,27 +1148,48 @@ uint32_t SidMachine::baFree(uint32_t limit) const
 {
    int32_t start;
    uint32_t end;
-   if (!baWindow(0, start, end) || start >= (int32_t)limit) return limit;
-   return start > 0 ? (uint32_t)start : 0;
+   const uint32_t free = !baWindow(0, start, end) || start >= (int32_t)limit ? limit : start > 0 ? (uint32_t)start : 0;
+   return free && spritesArmed() ? spriteFree(free) : free;
 }
 
-// In a badline's window, from the cycle the held CPU's read stops reaching the bus: the cycles up
-// to the one where it reaches it again, which the CPU, held, spends doing nothing (see tick). The
+// The run of set bits in ba_ from bit c.
+static uint32_t baRun(const uint32_t *ba, uint32_t c)
+{
+   uint32_t run = 0;
+   while (c < 96)
+   {
+      const uint32_t shift = c & 31, room = 32 - shift, bits = ba[c >> 5] >> shift;
+      const uint32_t ones = ~bits ? (uint32_t)__builtin_ctz(~bits) : 32, n = ones < room ? ones : room;
+      run += n;
+      c += n;
+      if (n < room) break;
+   }
+   return run;
+}
+
+// From a cycle the held CPU waits in: the BA-low cycles left in its run in this line, which the CPU,
+// held, spends doing nothing (see tick); its read reaches no chip until the cycle after them. The
 // RDY that holds it into that cycle stays set across the skip.
 uint32_t SidMachine::stallSpan(uint32_t limit)
 {
-   if (!baLine_ || lineCycle_ < AecFrom || lineCycle_ >= BaFrom + BaCycles || !linesQuiet()) return 0;
-   const uint32_t left = (uint32_t)(BaFrom + BaCycles - lineCycle_);
-   return eventSpan(left < limit ? left : limit);
+   if (!baLine_ || !linesQuiet()) return 0;
+   const uint32_t left = baRun(ba_, lineCycle_);
+   return left ? eventSpan(left < limit ? left : limit) : 0;
 }
 
 // At the fetch of the driver's JMP idle: the cycles that can be skipped. JMP idle only reads, so in
 // a badline's window every cycle is a stall, and the CPU's place in the loop moves by the cycles
 // outside them. The skip ends where those are a multiple of the JMP's 3 and the cycle before is not
-// in a window, so the CPU is at the same fetch, which it does not repeat.
+// in a window, so the CPU is at the same fetch, which it does not repeat. With sprites on, the skip
+// ends before the next BA-low cycle instead.
 uint32_t SidMachine::idleSpan(uint32_t limit)
 {
    if (!linesQuiet()) return 0;
+   if (spritesArmed())
+   {
+      const uint32_t t = baFree(eventSpan(limit));
+      return t - t % 3;
+   }
    uint32_t t = eventSpan(limit);
    for (int tries = 0; tries < 6 && t; tries++)
    {
@@ -1116,19 +1380,33 @@ void SidMachine::skipCycles(uint32_t cycles)
    countDown(cia1_, cycles);
    countDown(cia2_, cycles);
    for (CiaLazy &z : lazy_) z.at = cycle_ + cycles;
+   cycle_ += cycles;
+   skipped_ += cycles;
+   if (spritesArmed() && (sprites_.dma || sprites_.fetch || spriteMatchIn() <= cycles))
+   {
+      // Sprite DMA moves from line to line: each VIC event in the skip runs, as it would ticked.
+      for (uint32_t left = cycles;;)
+      {
+         const uint32_t to = (uint32_t)(vicNext_ - lineCycle_);
+         if (to > left) { lineCycle_ = (uint16_t)(lineCycle_ + left); return; }
+         left -= to;
+         lineCycle_ = vicNext_;
+         vicEvent();
+      }
+   }
    const uint32_t at = lineCycle_ + cycles, crossed = at / cyclesPerLine_;
    line_ = (uint16_t)((line_ + crossed) % linesPerFrame_);
    lineCycle_ = (uint16_t)(at % cyclesPerLine_);
-   cycle_ += cycles;
-   skipped_ += cycles;
    if (crossed)
    {
       // The last of lines $30 and $F8 the skip started decides the latch, as ticking would have.
       const uint32_t since30 = (line_ + linesPerFrame_ - 0x30) % linesPerFrame_, sinceF8 = (line_ + linesPerFrame_ - 0xF8) % linesPerFrame_;
       if (sinceF8 < crossed && sinceF8 < since30) denLatch_ = false;
       else if (since30 < crossed) denLatch_ = (vic_[0x11] & 0x10) != 0;
+      ba_[0] = ba_[1] = ba_[2] = 0;   // no sprite fetches reach this line: none were on
       vicBadline();
    }
+   vicNext_ = nextVicEvent();
 }
 
 // The lazy CIA tick. A CIA costs more to tick than the 6510, and in most cycles it only counts:
