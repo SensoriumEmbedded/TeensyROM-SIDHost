@@ -272,6 +272,7 @@ static FLASHMEM bool C64Dma(DMA_Trans_RnW rnw, uint16_t addr, uint8_t *buf, uint
       if (Playing) ServicePlayback();
    const bool heldOff = SidPlayer::HoldOff;   // a pause keeps the player held off after this
    SidPlayer::HoldOff = true;
+   SidPlayer::wakeSnoop();   // the transfer runs in the PHI2 interrupt
    began = millis();
    while (SidPlayer::Holding || DMA_State != DMA_S_DisableReady)
       if (millis() - began >= DmaIdleWaitmS) { SidPlayer::HoldOff = heldOff; return false; }
@@ -770,6 +771,7 @@ static FLASHMEM void TogglePause()
 // the spectrum shows, its samples up to each write.
 static FLASHMEM void ServicePlayback()
 {
+   SidPlayer::checkWake();
    if (Paused) return;
    bool played = false;
    const uint32_t began = ARM_DWT_CYCCNT;
@@ -872,8 +874,10 @@ static FLASHMEM void ShowPlayStats()
    Canvas.line(17, line, Overflows ? 10 : 7);
    n = AddCount(line, cap, 0, "Screen ", SidPlayer::DispBytes);
    n = AddCount(line, cap, n, " holds ", SidPlayer::DispHolds);
-   AddCount(line, cap, n, " raster ", SidPlayer::RasterReads);
-   Canvas.line(18, line, 7);
+   if (SidPlayer::MissedWakes) AddCount(line, cap, n, " missed ", SidPlayer::MissedWakes);
+   else if (!SidPlayer::QuietOn) snprintf(line + n, cap - n, " quiet off");
+   else snprintf(line + n, cap - n, " quiet %lu%%", (unsigned long)SidPlayer::quietPercent());
+   Canvas.line(18, line, SidPlayer::MissedWakes ? 10 : 7);
    // Each picture view's visuals, on rows 11 and 13 between the bench's lines and the key's.
    for (uint8_t worst = 0; worst < 2; worst++)
    {

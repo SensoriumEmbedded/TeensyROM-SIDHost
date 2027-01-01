@@ -126,6 +126,24 @@ namespace SidPlayer
    static volatile uint32_t WakeArm;
    static uint32_t IdleWakeArm;
 
+   // Quiet: between holds the snoop masks its own interrupt, the PHI2 pin's at the GPIO, since the
+   // core's isrPHI2 takes about half the CPU on every bus cycle and serves nothing then: the stub
+   // runs from RAM, and the beam is extrapolated. GPT2's compare unmasks it QuietEarlyCycles before
+   // WakeArm, and thread mode does whenever it brings a hold sooner or holds the player off (wakeSnoop).
+   // The menu button's and the reset's interrupts share the vector and are not masked.
+   static constexpr uint32_t QuietMinCycles = 12;    // no mask for a wake sooner than this
+   static constexpr uint32_t QuietEarlyCycles = 4;   // the timer's latency, and a cycle back before the snoop decides
+   static volatile uint32_t *Phi2Gpio;      // the pin's GPIO, indexed as the Teensy core's attachInterrupt does
+   static uint32_t Phi2Mask;
+   static constexpr uint8_t GpioImr = 5, GpioIsr = 6;
+   static bool QuietOn;                     // GPT2 counts at the rate the wake times assume
+   static volatile bool QuietMasked;
+   static uint32_t QuietMinArm, QuietEarlyArm, GptPerArmQ32;
+   static volatile uint32_t QuietAt, QuietWakeArm;
+   static volatile uint32_t QuietUnits;     // time masked, in 1,024 ARM cycles
+   static volatile uint32_t MissedWakes;    // wakes the timer did not make, made late by checkWake
+   static uint32_t QuietSinceMs;
+
    // Points at the next call to play, passing over frames that are done (or empty) and
    // counting them; leaves HaveNext false when the ring is empty. Interrupt context, or
    // thread mode with interrupts off.
@@ -316,6 +334,49 @@ namespace SidPlayer
       return false;
    }
 
+   // With interrupts off, or from quietWake: the snoop, the only other writer, cannot run while
+   // the pin is masked.
+   static inline void unmask(uint32_t now)
+   {
+      if (!QuietMasked) return;
+      QuietMasked = false;
+      QuietUnits = QuietUnits + ((now - QuietAt) >> 10);
+      // A stale stamp makes the core's late-cycle adjust date the next cycle's start far back,
+      // and it would read the bus at entry, before the address is valid.
+      LastCycCnt = now;
+      Phi2Gpio[GpioIsr] = Phi2Mask;   // the edges latched while masked: the next one is the first
+      Phi2Gpio[GpioImr] |= Phi2Mask;
+   }
+
+   // Masks the snoop's interrupt until QuietEarlyCycles before the WakeArm wantHold just set.
+   // True: isrPHI2 returns at once, as nothing reads the cartridge.
+   static inline bool quiet(uint32_t now)
+   {
+      if (!QuietOn || (int32_t)(WakeArm - now) < (int32_t)QuietMinArm) return false;   // the snoop checked HoldOff
+      const uint32_t wakeAt = WakeArm - QuietEarlyArm;
+      GPT2_OCR1 = GPT2_CNT + (uint32_t)(((uint64_t)(wakeAt - now) * GptPerArmQ32) >> 32);
+      QuietAt = now;
+      QuietWakeArm = wakeAt;
+      QuietMasked = true;
+      Phi2Gpio[GpioImr] &= ~Phi2Mask;
+      return true;
+   }
+
+   static FASTRUN void quietWake()
+   {
+      GPT2_SR = GPT_SR_OF1;
+      unmask(ARM_DWT_CYCCNT);
+      asm volatile("dsb");   // the flag is clear before the return, or the interrupt comes again
+   }
+
+   // After thread mode brings a hold sooner or holds the player off: the snoop runs again.
+   static MASKEDRUN void wakeSnoop()
+   {
+      __disable_irq();
+      unmask(ARM_DWT_CYCCNT);
+      __enable_irq();
+   }
+
    static FASTRUN bool snoop(uint16_t, bool)
    {
       if (!Holding)
@@ -330,7 +391,7 @@ namespace SidPlayer
          }
          // Not a wait for a time: checked again on every cycle until it clears.
          if (HoldOff || DMA_State != DMA_S_DisableReady) return false;
-         if (!wantHold(now)) return false;
+         if (!wantHold(now)) return quiet(now);
          DMA_State = DMA_S_StartAsynch;   // this interrupt's tail and the next ones assert /DMA
          Holding = true;
          return false;
@@ -422,6 +483,66 @@ namespace SidPlayer
       return true;
    }
 
+   static MASKEDRUN void clockPair(uint32_t &arm, uint32_t &gpt)
+   {
+      __disable_irq();
+      arm = ARM_DWT_CYCCNT;
+      gpt = GPT2_CNT;
+      __enable_irq();
+   }
+
+   // GPT2 free-running on the peripheral clock, which the Teensy core runs from the 24 MHz crystal,
+   // as it does the CPU's PLL: so 24 MHz in F_CPU_ACTUAL exactly. Checked, since that is the core's
+   // choice; quiet stays off if it is not so.
+   static FLASHMEM void quietSetUp()
+   {
+      static bool done;
+      if (done) return;
+      done = true;
+      Phi2Gpio = portOutputRegister(PHI2_PIN);
+      Phi2Mask = digitalPinToBitMask(PHI2_PIN);
+      CCM_CCGR0 |= CCM_CCGR0_GPT2_BUS(CCM_CCGR_ON) | CCM_CCGR0_GPT2_SERIAL(CCM_CCGR_ON);
+      GPT2_CR = 0;
+      GPT2_PR = 0;
+      GPT2_IR = 0;
+      GPT2_SR = 0x3F;
+      GPT2_CR = GPT_CR_CLKSRC(1) | GPT_CR_FRR | GPT_CR_ENMOD;
+      GPT2_CR |= GPT_CR_EN;
+      GptPerArmQ32 = (uint32_t)(((uint64_t)24000000 << 32) / F_CPU_ACTUAL);
+      uint32_t arm0, gpt0, arm1, gpt1;
+      clockPair(arm0, gpt0);
+      delayMicroseconds(2000);
+      clockPair(arm1, gpt1);
+      const uint32_t want = (uint32_t)(((uint64_t)(arm1 - arm0) * GptPerArmQ32) >> 32), got = gpt1 - gpt0;
+      QuietOn = got > want - want / 1000 && got < want + want / 1000;
+      GPT2_SR = 0x3F;
+      GPT2_IR = GPT_IR_OF1IE;
+      attachInterruptVector(IRQ_GPT2, quietWake);
+      NVIC_SET_PRIORITY(IRQ_GPT2, 32);   // below the PHI2 interrupt's 16: it never delays a bus cycle
+      NVIC_ENABLE_IRQ(IRQ_GPT2);
+   }
+
+   // A wake the timer should have made long since, made now and counted: never, if all is well.
+   static MASKEDRUN void checkWake()
+   {
+      __disable_irq();
+      const uint32_t now = ARM_DWT_CYCCNT;
+      if (QuietMasked && (int32_t)(now - QuietWakeArm) > (int32_t)(8 * QuietEarlyArm))
+      {
+         MissedWakes = MissedWakes + 1;
+         unmask(now);
+      }
+      __enable_irq();
+   }
+
+   // The share of the time since begin the snoop's interrupt was masked, in percent.
+   static FLASHMEM uint32_t quietPercent()
+   {
+      const uint32_t ms = millis() - QuietSinceMs;
+      const uint64_t us = (uint64_t)QuietUnits * 1024 / (F_CPU_ACTUAL / 1000000);
+      return ms ? (uint32_t)(us / 10 / ms) : 0;
+   }
+
    // clockHz: the emulated machine's clock, so a tune plays at its own rate on either machine.
    // sid2, sid3: the header's extra chips (sidExtraAddr), 0 when absent. realNtsc: the machine
    // the bus belongs to, whose beam the screen follows.
@@ -444,6 +565,12 @@ namespace SidPlayer
       DispHoldArm = (uint32_t)((uint64_t)F_CPU_ACTUAL * DispHoldCycles / realHz);
       SoloRoomArm = DispHoldArm + 3 * LeadArm;
       IdleWakeArm = F_CPU_ACTUAL / 4;
+      quietSetUp();
+      wakeSnoop();
+      QuietMinArm = (uint32_t)((uint64_t)F_CPU_ACTUAL * QuietMinCycles / realHz);
+      QuietEarlyArm = (uint32_t)((uint64_t)F_CPU_ACTUAL * QuietEarlyCycles / realHz);
+      QuietUnits = MissedWakes = 0;
+      QuietSinceMs = millis();
       WakeArm = ARM_DWT_CYCCNT;
       Head = Count = 0;
       NextCall = 0;
@@ -462,6 +589,7 @@ namespace SidPlayer
    static FLASHMEM bool holdOff(uint32_t waitmS)
    {
       HoldOff = true;
+      wakeSnoop();
       const uint32_t began = millis();
       while (Holding)
          if (millis() - began >= waitmS) return false;
@@ -504,6 +632,7 @@ namespace SidPlayer
       asm volatile("" ::: "memory");   // the spans are in place before the snoop may read them
       DispPending = n > 0;
       WakeArm = ARM_DWT_CYCCNT;
+      wakeSnoop();
       return true;
    }
 
@@ -512,6 +641,7 @@ namespace SidPlayer
    {
       KeysWanted = true;
       WakeArm = ARM_DWT_CYCCNT;
+      wakeSnoop();
    }
 
    // Asks for where a real line begins (EdgeWanted); EdgeNew once it is in.
@@ -520,6 +650,7 @@ namespace SidPlayer
       EdgeNew = false;
       EdgeWanted = true;
       WakeArm = ARM_DWT_CYCCNT;
+      wakeSnoop();
    }
 
    // The emulated cycle's length in ARM cycles, 16.16: the phase lock's measure of the real
@@ -533,6 +664,7 @@ namespace SidPlayer
       LeadArm = lead;
       ChainArm = chain;
       if (HaveNext) aim();
+      unmask(ARM_DWT_CYCCNT);   // a call can be due sooner at the new rate
       __enable_irq();
    }
 
@@ -551,6 +683,7 @@ namespace SidPlayer
       }
       CallsOff = false;
       WakeArm = ARM_DWT_CYCCNT;
+      unmask(WakeArm);
       __enable_irq();
       return moved;
    }
@@ -574,6 +707,7 @@ namespace SidPlayer
          {
             aim();
             WakeArm = ARM_DWT_CYCCNT;
+            unmask(WakeArm);
          }
       }
       __enable_irq();
