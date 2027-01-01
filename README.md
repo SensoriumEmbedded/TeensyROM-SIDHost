@@ -45,7 +45,7 @@ Roughly in the order they will come:
 * **Sample tunes.** Today the busiest, such as sample players that play through the C64's
   NMI, are more than the TeensyROM can emulate in real time: they stutter, and a short
   key tap can be missed (hold the key a moment longer). Planned: more of them in real
-  time, and a key that blanks the screen so no badline delays their writes.
+  time.
 * **Playlists, browsing and composer pictures** inside SIDHost. Today SIDHost plays the
   songs of the one tune it was launched with.
 * **Two and three SIDs** in the views and muting. Today such a tune writes every chip, at
