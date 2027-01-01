@@ -19,6 +19,10 @@
 ;   - The loop runs from RAM, not from the cartridge. A cartridge read is the
 ;     PHI2 interrupt's longest path (it drives the bus until the data hold
 ;     time), and every cycle it spends there is taken from the emulator.
+;   - RESTORE does nothing. The KERNAL's NMI handler would start this cartridge
+;     over, or, finding none (the host serves the cartridge only while it needs
+;     the bus) and RUN/STOP held, go to BASIC: either way the host would go on
+;     drawing over a screen that was no longer its own.
 ;
 ; The cartridge is never switched off: after the copy nothing reads it, writes
 ; to $8000-$9FFF still reach RAM, and the VIC sees RAM there, so every VIC bank
@@ -36,7 +40,7 @@
 ;          vector first and this byte in a transfer of its own, so the loop never
 ;          sees one without the other.
 ;   $0342  the vector
-;   $0344  the main loop, copied here from the cartridge
+;   $0344  the main loop and the NMI's RTI, copied here from the cartridge
 
 MBREADY    = $033F
 SCRATCH    = $0340
@@ -51,6 +55,7 @@ SRC        = $FB                ; zero-page pointers for the copy
 DST        = $FD
 
 COLOR      = $0286
+NMIVEC     = $0318
 CIA1ICR    = $DC0D
 
 IOINIT     = $FDA3
@@ -114,6 +119,10 @@ coldstart:
         sta LOOPADDR,x
         dex
         bpl -
+        lda #<nmi
+        sta NMIVEC
+        lda #>nmi
+        sta NMIVEC+1
         lda #$7F                ; CIA 1's interrupts off, one already raised dropped
         sta CIA1ICR
         lda CIA1ICR
@@ -129,6 +138,8 @@ main:
         lda GOFLAG
         beq main
         jmp (GOVEC)
+nmi:
+        rti
 }
 looplen = * - loopsrc
 
