@@ -391,8 +391,9 @@ namespace SidPlayer
    }
 
    // The call at Ring[Head], NextCall, becomes the hold's. first: the hold's first call, whose lead
-   // is what LeadCycles bought; a chained call's is what the last one left.
-   static inline void takeUpCall(bool first)
+   // is what LeadCycles bought; a chained call's is what the last one left, and it starts no sooner
+   // than `after`.
+   static inline void takeUpCall(bool first, uint32_t after)
    {
       const SidFrame &f = *Ring[Head].frame;
       const SidCall &c = f.calls[NextCall];
@@ -400,11 +401,7 @@ namespace SidPlayer
       const int32_t slack = (int32_t)(NextDue - now);
       if (first && slack < MinSlackArm) MinSlackArm = slack;
       if (slack < 0) LateCalls = LateCalls + 1;
-      Call.writes = f.writes + c.first;
-      Call.count = c.count;
-      Call.due = slack < 0 ? now : NextDue;
-      Call.next = Call.slip = 0;
-      Call.started = false;
+      sidHoldTakeUp(Call, f.writes + c.first, c.count, NextDue, first || (int32_t)(after - now) < 0 ? now : after);
    }
 
    // The call's writes are made. A call due sooner than LeadCycles after it could not be held for
@@ -414,7 +411,8 @@ namespace SidPlayer
    {
       Calls = Calls + 1;
       Writes = Writes + Call.count;
-      BaWaits = BaWaits + Call.slip;
+      BaWaits = BaWaits + Call.waits;
+      const uint32_t ended = Call.due + (uint32_t)(((uint64_t)Call.writes[Call.count - 1].offset * ArmPerCycleQ16) >> 16);
       NextCall++;
       aim();
       bool more = HaveNext && !HoldOff && !CallsOff && (int32_t)(NextDue - ARM_DWT_CYCCNT) < (int32_t)LeadArm;
@@ -426,7 +424,7 @@ namespace SidPlayer
       }
       if (!more) return false;
       Chained = Chained + 1;
-      takeUpCall(false);
+      takeUpCall(false, sidHoldAfter(Call, (int32_t)(NextDue - ended), HoldTiming));
       return true;
    }
 
@@ -539,7 +537,7 @@ namespace SidPlayer
             release();
             return true;
          }
-         takeUpCall(true);
+         takeUpCall(true, 0);
       }
       callCycles();
       return true;

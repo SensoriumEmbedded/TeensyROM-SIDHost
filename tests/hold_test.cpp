@@ -7,6 +7,8 @@
 // then, or at the BA check if BA is low. SidBus.h's call loop is mirrored here: decide on the
 // coming edge, return if it carries nothing, wait for it only while phi2 is still high, and after
 // an access go on only to a write due on the next edge.
+// The reference puts each write on the later of two cycles: its own time, or the write before it
+// plus the tune's gap, cut to SidHoldMinGap if it is longer.
 // Build: c++ -std=gnu++17 -I host tests/hold_test.cpp
 #undef NDEBUG
 #include <assert.h>
@@ -14,6 +16,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <vector>
+#include <algorithm>
 #include "SidHold.h"
 
 enum : uint32_t { ArmHz = 816000000, PalHz = 985248, NtscHz = 1022727 };
@@ -37,8 +40,9 @@ struct Landing { uint32_t edge; bool late; };
 struct Run
 {
    std::vector<Landing> landed;       // each write, in order
-   std::vector<uint32_t> slips;       // each call's
-   std::vector<uint32_t> takenUp;     // each call's due, as the hold took it up
+   std::vector<uint32_t> waits;       // each call's cycles waited for BA
+   std::vector<uint32_t> dues;        // each call's own time, and when the hold took it up
+   std::vector<uint32_t> takenUp;
    std::vector<bool> seen;            // edges an interrupt decided on while phi2 was high
    double busy = 0, held = 0;         // ARM cycles the interrupt kept, and the hold lasted
 };
@@ -60,6 +64,13 @@ struct Bus
 
 struct CallSpec { uint32_t dueEdge; double duePhase; std::vector<BusWrite> writes; };
 
+static uint32_t later(uint32_t a, uint32_t b) { return (int32_t)(a - b) < 0 ? b : a; }
+// From the last write of the call before to this call's first, in ARM cycles of the tune's own time.
+static int32_t tuneGap(const CallSpec &before, uint32_t dueBefore, uint32_t due, const SidHoldTiming &tim)
+{
+   return (int32_t)(due - dueBefore - (uint32_t)llround(before.writes.back().offset * 4294967296.0 / tim.busPerArmQ32));
+}
+
 // The hold, run as SidBus.h runs it. Returns what landed where.
 static Run perCycle(const Bus &bus, const SidHoldTiming &tim, const std::vector<CallSpec> &calls, uint32_t grantEdge, const Setup &s)
 {
@@ -70,12 +81,10 @@ static Run perCycle(const Bus &bus, const SidHoldTiming &tim, const std::vector<
    const auto takeUp = [&](double t)
    {
       const uint32_t now = bus.u32(t), due = bus.u32(bus.edge(calls[ci].dueEdge) + calls[ci].duePhase * bus.period);
-      call.writes = calls[ci].writes.data();
-      call.count = (uint16_t)calls[ci].writes.size();
-      call.due = (int32_t)(due - now) < 0 ? now : due;
-      call.next = call.slip = 0;
-      call.started = false;
-      run.takenUp.push_back(call.due);
+      const uint32_t soonest = ci ? later(now, sidHoldAfter(call, tuneGap(calls[ci - 1], call.due, due, tim), tim)) : now;
+      sidHoldTakeUp(call, calls[ci].writes.data(), (uint16_t)calls[ci].writes.size(), due, soonest);
+      run.dues.push_back(due);
+      run.takenUp.push_back(now);
    };
    // DMAByte's access ends this far before the next falling edge, or runs past it.
    const auto accessEnd = [&](uint32_t j) { return bus.edge(j + 1) - (rndf() < s.delayChance ? -10.0 - rnd(50) : 20.0 + rnd(90)); };
@@ -90,7 +99,7 @@ static Run perCycle(const Bus &bus, const SidHoldTiming &tim, const std::vector<
       {
          if (call.next >= call.count)
          {
-            run.slips.push_back(call.slip);
+            run.waits.push_back(call.waits);
             if (++ci == calls.size()) { done = true; t = bus.edge(bus.coming(t)); break; }   // release at phi2 falling
             takeUp(t);
          }
@@ -147,36 +156,49 @@ static Run perCycle(const Bus &bus, const SidHoldTiming &tim, const std::vector<
 }
 
 // The loop it replaces, on the edges the interrupts reached: the call starts on the first such
-// edge at or after its due time, and a write goes out on the first such edge its offset and slip
-// have come by.
+// edge it may, and a write goes out on the first such edge its cycle has come by. Edges are
+// counted, not worked out from the clock.
 static Run reference(const Bus &bus, const SidHoldTiming &tim, const std::vector<CallSpec> &calls, const Run &model, uint32_t grantEdge)
 {
    Run run;
    size_t ci = 0, w = 0;
-   uint32_t slip = 0, startedAt = 0;
+   uint32_t waits = 0, startEdge = 0, behind = 0, want = 0, last = 0;
    bool started = false;
+   const int32_t h = (int32_t)tim.halfArm, poll = h / 8;
    for (uint32_t j = grantEdge + 1; j < bus.baLow.size() && ci < calls.size(); j++)
    {
       if (!model.seen[j]) continue;
-      const uint32_t fell = bus.fell(j), due = model.takenUp[ci];
+      const uint32_t fell = bus.fell(j), due = model.dues[ci];
+      const std::vector<BusWrite> &ws = calls[ci].writes;
       bool startedLate = false;
       if (!started)
       {
-         if ((int32_t)(fell - due) < 0) continue;
+         uint32_t from = later(due, model.takenUp[ci]);
+         if (ci)
+         {
+            const int32_t gap = tuneGap(calls[ci - 1], model.dues[ci - 1], due, tim);
+            from = later(from, bus.fell(last) + (uint32_t)((gap < 16 * h ? gap : 16 * h) - h));
+         }
+         if ((int32_t)(fell - from) < 0) continue;
          started = true;
-         startedAt = fell;
-         startedLate = fell - due > 2 * tim.halfArm + tim.halfArm / 8;
+         startEdge = j;
+         behind = (uint32_t)fmax(0, floor(((double)(fell - due) - h - poll) * tim.busPerArmQ32 / 4294967296.0 + 0.5));
+         want = behind + ws[0].offset;
+         startedLate = (int32_t)(fell - from) > 2 * h + poll;
       }
-      const uint32_t cycle = sidBusCycles(fell - startedAt, tim.busPerArmQ32);
-      const uint32_t want = calls[ci].writes[w].offset + slip;
+      const uint32_t cycle = behind + (j - startEdge);
       if (cycle < want) continue;
-      if (bus.baLow[j]) { slip++; continue; }
+      if (bus.baLow[j]) { want++; waits++; continue; }
       run.landed.push_back({j, startedLate || cycle > want});
-      if (++w == calls[ci].writes.size())
+      last = j;
+      if (++w == ws.size())
       {
-         run.slips.push_back(slip);
-         ci++; w = 0; slip = 0; started = false;
+         run.waits.push_back(waits);
+         ci++; w = 0; waits = 0; started = false;
+         continue;
       }
+      const uint32_t gap = ws[w].offset - ws[w - 1].offset;
+      want = std::max<uint32_t>(ws[w].offset, want + std::min<uint32_t>(gap, 8));
    }
    return run;
 }
@@ -195,7 +217,7 @@ static std::vector<BusWrite> makeWrites(uint32_t n)
    return ws;
 }
 
-struct Totals { uint32_t runs = 0, writes = 0, late = 0, edgesMissed = 0; double busy = 0, held = 0; };
+struct Totals { uint32_t runs = 0, writes = 0, late = 0, edgesMissed = 0, behind = 0, caughtUp = 0; double busy = 0, held = 0; };
 
 static void trial(const Setup &s, bool delays, Totals &tot)
 {
@@ -213,7 +235,7 @@ static void trial(const Setup &s, bool delays, Totals &tot)
    for (uint32_t j = 0; j < edges; j++) { bus.freeWork[j] = rndf() < s.freeChance; bus.poll[j] = (uint8_t)rnd(4); }
    for (uint32_t k = 0; k < 6; k++)   // badline windows, and a sprite's few cycles
    {
-      const uint32_t at = 20 + rnd(edges - 100), len = rnd(2) ? 40 + rnd(4) : 2 + rnd(4);
+      const uint32_t at = 20 + rnd(rnd(2) ? 2000 : edges - 100), len = rnd(2) ? 40 + rnd(4) : 2 + rnd(4);
       for (uint32_t j = at; j < at + len; j++) bus.baLow[j] = true;
    }
    const uint32_t grantEdge = 10 + rnd(20);
@@ -223,7 +245,7 @@ static void trial(const Setup &s, bool delays, Totals &tot)
    for (uint32_t i = 0; i < n; i++)
    {
       CallSpec c{at, rndf(), makeWrites(1 + rnd(40))};
-      if (i == 0 && rnd(8) == 0) c.dueEdge = grantEdge - rnd(3);   // due before the hold came: a late call
+      if (i == 0 && rnd(8) == 0) c.dueEdge = grantEdge - rnd(10);   // due before the hold came: a late call
       at += c.writes.back().offset + 1 + rnd(60);   // chained, due soon after, or already due
       calls.push_back(c);
    }
@@ -235,7 +257,7 @@ static void trial(const Setup &s, bool delays, Totals &tot)
    for (const CallSpec &c : calls) written += c.writes.size();
    assert(model.landed.size() == written);
    assert(ref.landed.size() == written);
-   assert(model.slips == ref.slips);
+   assert(model.waits == ref.waits);
    for (size_t i = 0; i < written; i++)
    {
       if (model.landed[i].edge != ref.landed[i].edge || model.landed[i].late != ref.landed[i].late)
@@ -250,6 +272,35 @@ static void trial(const Setup &s, bool delays, Totals &tot)
    if (!delays)
       for (const Landing &l : model.landed)
          if (l.late) { fprintf(stderr, "FAIL: a write lands late on edge %u with no delay\n", l.edge); assert(false); }
+   // And the spacing, from the landings alone: no write before its own time, no gap shorter than the
+   // tune's or SidHoldMinGap, a gap up to that as the tune has it unless BA held the write.
+   if (!delays)
+   {
+      size_t i = 0;
+      for (size_t ci = 0; ci < calls.size(); ci++)
+      {
+         bool wasBehind = false;
+         for (size_t w = 0; w < calls[ci].writes.size(); w++, i++)
+         {
+            const uint32_t edge = model.landed[i].edge;
+            const double own = calls[ci].dueEdge + calls[ci].duePhase + calls[ci].writes[w].offset, off = edge - own;
+            assert(off > -0.5);
+            if (off > 1.5) { tot.behind++; wasBehind = true; }
+            else if (wasBehind) { tot.caughtUp++; wasBehind = false; }
+            if (!i) continue;
+            const uint32_t apart = edge - model.landed[i - 1].edge;
+            if (!w)
+            {
+               const double gap = own - (calls[ci - 1].dueEdge + calls[ci - 1].duePhase + calls[ci - 1].writes.back().offset);
+               assert(apart + 1 > fmin(gap, 8));
+               continue;
+            }
+            const uint32_t gap = calls[ci].writes[w].offset - calls[ci].writes[w - 1].offset;
+            assert(apart >= std::min<uint32_t>(gap, 8));
+            if (gap <= 8 && !bus.baLow[edge - apart + gap]) assert(apart == gap);
+         }
+      }
+   }
    for (uint32_t j = grantEdge + 1; j <= model.landed.back().edge; j++) tot.edgesMissed += !model.seen[j];
    tot.runs++;
    tot.writes += (uint32_t)written;
@@ -257,8 +308,64 @@ static void trial(const Setup &s, bool delays, Totals &tot)
    tot.held += model.held;
 }
 
+// Calls of writes at `offsets`, the first due on edge 100, with BA low on [from, to) edges after it:
+// the edges the writes land on, counted from there. The hold is granted at `grant`.
+struct Fixed { int due; std::vector<uint16_t> offsets; };
+static std::vector<int> landings(const std::vector<Fixed> &in, const std::vector<std::pair<int, int>> &ba, int grant = -10)
+{
+   Bus bus;
+   bus.period = (double)ArmHz / PalHz;
+   bus.f0 = bus.period * 4;
+   bus.base = 0xFFFFFFFFu - 200000;
+   bus.refuseArm = 200 * (ArmHz / 1e9);
+   bus.baLow.assign(2000, false);
+   bus.freeWork.assign(2000, false);
+   bus.poll.assign(2000, 1);
+   for (const auto &b : ba) for (int j = b.first; j < b.second; j++) bus.baLow[100 + j] = true;
+   std::vector<CallSpec> calls;
+   for (const Fixed &f : in)
+   {
+      calls.push_back(CallSpec{(uint32_t)(99 + f.due), 0.5, {}});
+      for (uint16_t o : f.offsets) calls.back().writes.push_back(BusWrite{o, 0xD400, 0, 0});
+   }
+   const SidHoldTiming tim{(uint32_t)(((uint64_t)PalHz << 32) / ArmHz), ArmHz / PalHz / 2};
+   std::vector<int> at;
+   for (const Landing &l : perCycle(bus, tim, calls, (uint32_t)(100 + grant), Setup{PalHz, 0, 0.3, 0, 0}).landed) at.push_back((int)l.edge - 100);
+   return at;
+}
+
+static void expect(const char *what, const std::vector<int> &got, const std::vector<int> &want)
+{
+   if (got == want) return;
+   fprintf(stderr, "FAIL: %s:", what);
+   for (int g : got) fprintf(stderr, " %d", g);
+   fprintf(stderr, ", want");
+   for (int g : want) fprintf(stderr, " %d", g);
+   fprintf(stderr, "\n");
+   assert(false);
+}
+
+static void cases()
+{
+   using V = std::vector<int>;
+   expect("in time", landings({{0, {0, 4, 12, 21, 60}}}, {}), V{0, 4, 12, 21, 60});
+   // Five cycles behind at 10: a gap of 8 keeps its length, one of 9 gives a cycle, one of 33 the rest.
+   expect("a badline", landings({{0, {0, 10, 18, 27, 60, 64}}}, {{10, 15}}), V{0, 15, 23, 31, 60, 64});
+   expect("a run of stores after it", landings({{0, {0, 4, 8, 12, 16, 30}}}, {{4, 47}}), V{0, 47, 51, 55, 59, 67});
+   expect("two badlines", landings({{0, {0, 20, 40, 60, 120, 140, 200}}}, {{20, 40}, {120, 130}}), V{0, 40, 48, 60, 130, 140, 200});
+   expect("a pair of writes", landings({{0, {0, 20, 21, 40}}}, {{20, 30}}), V{0, 30, 31, 40});
+   // Granted 12 cycles after the call was due.
+   expect("a late start", landings({{0, {0, 4, 30, 50}}}, {}, 11), V{12, 16, 30, 50});
+   expect("a late start and short gaps", landings({{0, {0, 4, 8, 20}}}, {}, 11), V{12, 16, 20, 28});
+   // The delay a call ends with goes on to the next only through the gap between them.
+   expect("the next call close behind", landings({{0, {0, 10}}, {14, {0, 20}}}, {{10, 30}}), V{0, 30, 34, 42});
+   expect("the next call further on", landings({{0, {0, 10}}, {30, {0, 20}}}, {{10, 30}}), V{0, 30, 38, 50});
+   expect("the next call in time", landings({{0, {0, 10}}, {50, {0, 20}}}, {{10, 30}}), V{0, 30, 50, 70});
+}
+
 int main()
 {
+   cases();
    const Setup setups[] = {
       {PalHz, 0, 0.45, 0.03, 0.05}, {NtscHz, 0, 0.45, 0.03, 0.05},
       {PalHz, 300, 0.2, 0.03, 0.3}, {NtscHz, -300, 0.2, 0.03, 0.3},
@@ -271,8 +378,9 @@ int main()
       for (int i = 0; i < 3000; i++) trial(s, true, late);
       assert(in.late == 0);
       assert(late.late > 0);   // the delays did reach the writes
-      printf("%s %+.0f ppm: %u writes in time, %u edges passed over, held cycles kept %.0f %% of the time; with delays %u writes late\n",
-             s.busHz == PalHz ? "PAL" : "NTSC", s.ppm, in.writes, in.edgesMissed, 100 * in.busy / in.held, late.late);
+      assert(in.behind > 1000 && in.caughtUp > 100);
+      printf("%s %+.0f ppm: %u writes, %u behind their own time, back to it %u times, %u edges passed over, held cycles kept %.0f %% of the time; with delays %u writes late\n",
+             s.busHz == PalHz ? "PAL" : "NTSC", s.ppm, in.writes, in.behind, in.caughtUp, in.edgesMissed, 100 * in.busy / in.held, late.late);
    }
    printf("PASS: hold\n");
    return 0;
