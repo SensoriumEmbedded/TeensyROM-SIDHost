@@ -6,10 +6,11 @@
 //
 //   - LeadCycles before a call is due, the snoop asks for the hold (DMA_S_StartAsynch), and
 //     the interrupt's tail asserts /DMA on a safe cycle as it does for any DMA;
-//   - once held, one interrupt runs the whole call: it waits for the due time, puts each write
-//     on its cycle offset with DMAByte (the same bus cycle a DMA transfer makes), and releases
-//     /DMA on phi2 falling, as the tail does for DMA_S_StartDisable. A call that follows too
-//     closely to be held for on its own runs in the same hold.
+//   - once held, the interrupt of each bus cycle decides whether the cycle carries a write
+//     (SidHold.h) and returns at once if not. Each write goes on its cycle offset with DMAByte
+//     (the same bus cycle a DMA transfer makes), and after the last the hold releases /DMA on
+//     phi2 falling, as the tail does for DMA_S_StartDisable. A call that follows too closely to
+//     be held for on its own runs in the same hold.
 //
 // A write that finds BA low waits for the next cycle, and the writes after it move with it,
 // as the 6510 would have stalled. Nothing in the shared DMA engine changes.
@@ -32,18 +33,20 @@
 #pragma once
 #include "SidCalls.h"
 #include "SidCanvas.h"
+#include "SidHold.h"
 #include "SidKeys.h"
 
 namespace SidPlayer
 {
    // Cycles before a call's first write that the hold is asked for. The safe assert waits for a
    // read after a write, which the stub's loop makes every 11 cycles; the bench measured the hold
-   // at most 13 cycles after it was asked for. The interrupt spins through what is left, so every
-   // cycle here beyond the margin is taken from the emulator.
+   // at most 13 cycles after it was asked for. Until the grant, each interrupt runs the core's
+   // whole path and spins to phi2 falling; after it, a held cycle before the call costs only the
+   // interrupt's entry.
    static constexpr uint32_t LeadCycles = 30;
    // No call is chained into a hold if it would end more than this long after the hold began: the
-   // same bound SidFramePair's maxSpan puts on one call. So one interrupt keeps the CPU for at most
-   // this, or for a single call of up to maxSpan plus its lead.
+   // same bound SidFramePair's maxSpan puts on one call. So a hold lasts at most this, or a single
+   // call of up to maxSpan plus its lead.
    static constexpr uint32_t ChainCycles = 1000;
 
    struct Slot { const SidFrame *frame; uint32_t base; };   // base: ARM cycle at which the frame's cycle 0 is due
@@ -66,6 +69,13 @@ namespace SidPlayer
    static volatile uint32_t Chained;        // calls run in the hold of the call before them
    static volatile uint32_t BaWaits;        // cycles writes waited for BA: up to ~40 for each badline a call runs into
    static volatile int32_t MinSlackArm;     // the least time left when a hold reached its first call: what LeadCycles buys
+   static volatile uint32_t LateWrites;     // writes that landed after their cycle for want of an interrupt, not for BA
+
+   // The hold under way: begun once granted, and the call it is making.
+   static bool HoldBegun;
+   static uint32_t HeldAt;
+   static SidHoldCall Call;
+   static SidHoldTiming HoldTiming;
 
    // The call at Ring[Head], NextCall, and when it is due. The snoop runs on every bus cycle, so
    // this is worked out once per call (aim) and the cycles in between only compare the clock.
@@ -83,7 +93,6 @@ namespace SidPlayer
    static volatile uint16_t DispCount, DispIndex, DispOffset;
    static volatile bool DispPending;        // bytes of the last show() are still to go
    static uint32_t ArmPerLine, ArmPerFrame, DispHoldArm;
-   static uint32_t BusPerArmQ32;            // the real machine's cycles per ARM cycle, 0.32
    // The room a hold of its own needs before the next call: its grant (two leads, since a badline
    // can hold it back), at most DispHoldCycles, then the call's lead.
    static uint32_t SoloRoomArm;
@@ -279,12 +288,6 @@ namespace SidPlayer
       }
    }
 
-   // The real machine's bus cycles in `arm` ARM cycles, to the nearest.
-   static inline uint32_t busCycles(uint32_t arm)
-   {
-      return (uint32_t)(((uint64_t)arm * BusPerArmQ32 + 0x80000000u) >> 32);
-   }
-
    // A hold for the screen or the keyboard alone: it places the beam, scans the keys if asked,
    // then writes while the window is open, for at most DispHoldCycles. Timed by the clock, as a
    // pass can take two bus cycles (see the call loop).
@@ -377,6 +380,129 @@ namespace SidPlayer
       __enable_irq();
    }
 
+   // Ends the hold on phi2 falling, as the core's tail does for DMA_S_StartDisable.
+   static inline void release()
+   {
+      while (GP6_Phi2(ReadGPIO6));
+      SetDMADeassert;
+      DMA_State = DMA_S_DisableReady;
+      WakeArm = ARM_DWT_CYCCNT;   // what the hold changed is decided on from the next cycle
+      Holding = false;
+   }
+
+   // The call at Ring[Head], NextCall, becomes the hold's. first: the hold's first call, whose lead
+   // is what LeadCycles bought; a chained call's is what the last one left.
+   static inline void takeUpCall(bool first)
+   {
+      const SidFrame &f = *Ring[Head].frame;
+      const SidCall &c = f.calls[NextCall];
+      const uint32_t now = ARM_DWT_CYCCNT;
+      const int32_t slack = (int32_t)(NextDue - now);
+      if (first && slack < MinSlackArm) MinSlackArm = slack;
+      if (slack < 0) LateCalls = LateCalls + 1;
+      Call.writes = f.writes + c.first;
+      Call.count = c.count;
+      Call.due = slack < 0 ? now : NextDue;
+      Call.next = Call.slip = 0;
+      Call.started = false;
+   }
+
+   // The call's writes are made. A call due sooner than LeadCycles after it could not be held for
+   // in time, so it runs in this hold too, unless it would take the hold past ChainCycles or thread
+   // mode wants the bus. False: the hold ends.
+   static inline bool endCall()
+   {
+      Calls = Calls + 1;
+      Writes = Writes + Call.count;
+      BaWaits = BaWaits + Call.slip;
+      NextCall++;
+      aim();
+      bool more = HaveNext && !HoldOff && !CallsOff && (int32_t)(NextDue - ARM_DWT_CYCCNT) < (int32_t)LeadArm;
+      if (more)
+      {
+         const uint32_t span = Ring[Head].frame->calls[NextCall].span;
+         const uint32_t ends = NextDue + (uint32_t)(((uint64_t)span * ArmPerCycleQ16) >> 16);
+         more = (int32_t)(ends - HeldAt) < (int32_t)ChainArm;
+      }
+      if (!more) return false;
+      Chained = Chained + 1;
+      takeUpCall(false);
+      return true;
+   }
+
+   // Whether a held cycle no write wants has work: the beam's reads, the key scan, or screen bytes
+   // while the beam is outside the text. freeCycle decides again at the falling edge.
+   static inline bool freeWork(uint32_t at)
+   {
+      return SampleStep < 3 || KeyStep < KeyStepsDone || (DispPending && inWindow(at));
+   }
+
+   static inline void noteVolume(uint16_t a, uint8_t value)
+   {
+      if ((a & 0x1F) != 0x18) return;
+      if (ChipBase[1] && (a & 0xFFE0) == ChipBase[1]) LastVolume[1] = value;
+      else if (ChipBase[2] && (a & 0xFFE0) == ChipBase[2]) LastVolume[2] = value;
+      else if ((a & 0xFC00) == 0xD400) LastVolume[0] = value;   // $D418 or a mirror of it
+   }
+
+   // A call's hold, from one PHI2 interrupt on. It waits for a falling edge only if the edge carries
+   // a write, or a free cycle's work the next edge can spare (SidHold.h), and returns once an edge
+   // has nothing to carry, or has gone by. A write due on the cycle after a write is reached
+   // straight from DMAByte's end, a little before that edge: the write's bookkeeping waits until
+   // after it, inside the next DMAByte's wait for BA.
+   static inline void callCycles()
+   {
+      for (;;)
+      {
+         if (Call.next >= Call.count && !endCall())
+         {
+            release();
+            return;
+         }
+         const uint32_t now = ARM_DWT_CYCCNT;
+         const SidHoldStep step = sidHoldPlan(Call, now, HoldTiming);
+         if (step == SidHoldNothing || (step == SidHoldFree && !freeWork(now))) return;
+         // Phi2 low already: the edge went by while this interrupt waited, and DMAByte times its
+         // access from the edge itself. The next interrupt takes the next one.
+         if (!GP6_Phi2(ReadGPIO6)) return;
+         while (GP6_Phi2(ReadGPIO6));   // phi2 falling
+         uint32_t fell = ARM_DWT_CYCCNT;
+         StartCycCnt = fell;
+         if (step == SidHoldFree)
+         {
+            freeCycle();
+            return;
+         }
+         bool late = false;
+         if (!sidHoldWriteNow(Call, fell, HoldTiming, late)) return;   // the call starts on a later edge
+         for (;;)
+         {
+            const BusWrite &w = Call.writes[Call.next];
+            const bool nextToo = sidHoldNextToo(Call);
+            uint8_t value = w.value;
+            DMA_StartAddr = w.addr;
+            if (!DMAByte(&value))
+            {
+               sidHoldWrote(Call, false);   // BA low: the next interrupt has time for the next cycle
+               return;
+            }
+            const bool onTime = nextToo && GP6_Phi2(ReadGPIO6);
+            if (onTime)
+            {
+               while (GP6_Phi2(ReadGPIO6));   // phi2 falling
+               fell = ARM_DWT_CYCCNT;
+               StartCycCnt = fell;
+            }
+            noteVolume(w.addr, value);
+            if (late) LateWrites = LateWrites + 1;
+            if (sidHoldWrote(Call, true)) break;
+            if (!onTime) return;
+            late = false;
+            if (!sidHoldWriteNow(Call, fell, HoldTiming, late)) return;
+         }
+      }
+   }
+
    static FASTRUN bool snoop(uint16_t, bool)
    {
       if (!Holding)
@@ -393,93 +519,29 @@ namespace SidPlayer
          if (HoldOff || DMA_State != DMA_S_DisableReady) return false;
          if (!wantHold(now)) return quiet(now);
          DMA_State = DMA_S_StartAsynch;   // this interrupt's tail and the next ones assert /DMA
+         HoldBegun = false;
          Holding = true;
          return false;
       }
       if (DMA_State != DMA_S_TransferReady) return false;
-
-      const uint32_t heldAt = ARM_DWT_CYCCNT;
-      DMA_RnW = DMA_WRITE;
-      DMA_FixC64Addr = DMA_ADDR_FIXED;
-      SampleStep = 0;
-      EdgeChain = false;
-      KeyStep = KeysWanted ? 0 : KeyStepsDone;
-      if (!HoldIsCall)
+      if (!HoldBegun)
       {
-         runDisplay();
-         while (GP6_Phi2(ReadGPIO6));
-         SetDMADeassert;
-         DMA_State = DMA_S_DisableReady;
-         WakeArm = ARM_DWT_CYCCNT;
-         Holding = false;
-         return true;
-      }
-      // Runs calls while the bus is held. A call due sooner than LeadCycles after the last one
-      // ends could not be held again in time, so it runs in this hold too, unless it would take
-      // the hold past ChainCycles (the emulator needs the CPU back) or thread mode wants the bus.
-      for (bool more = true, first = true; more; first = false)
-      {
-         const uint32_t callDue = NextDue;
-         const Slot &s = Ring[Head];
-         const SidCall &c = s.frame->calls[NextCall];
-         const BusWrite *w = s.frame->writes + c.first;
-         const int32_t slack = (int32_t)(callDue - ARM_DWT_CYCCNT);
-         if (first && slack < MinSlackArm) MinSlackArm = slack;   // a chained call's lead is what the last one left
-         if (slack < 0) LateCalls = LateCalls + 1;
-         // The reads above can run past phi2 high after a chained call; the cycle count below must
-         // start from a falling edge, or DMAByte times its write from the middle of phi2 low.
-         while (!GP6_Phi2(ReadGPIO6));
-         bool started = false;
-         uint32_t startedAt = 0, slip = 0, next = 0;
-         while (next < c.count)
+         HoldBegun = true;
+         HeldAt = ARM_DWT_CYCCNT;
+         DMA_RnW = DMA_WRITE;
+         DMA_FixC64Addr = DMA_ADDR_FIXED;
+         SampleStep = 0;
+         EdgeChain = false;
+         KeyStep = KeysWanted ? 0 : KeyStepsDone;
+         if (!HoldIsCall)
          {
-            while (GP6_Phi2(ReadGPIO6));   // phi2 falling
-            const uint32_t fell = ARM_DWT_CYCCNT;
-            StartCycCnt = fell;
-            if (!started && (int32_t)(fell - callDue) >= 0) { started = true; startedAt = fell; }
-            // From the clock, not the passes: DMAByte times its write in nS and can finish after
-            // the next falling edge, most often on NTSC's shorter cycle, so a pass can take two
-            // cycles. A write whose cycle went by lands on the next one; the rest keep theirs.
-            const uint32_t cycle = started ? busCycles(fell - startedAt) : 0;
-            if (started && cycle >= w[next].offset + slip)
-            {
-               uint8_t value = w[next].value;
-               DMA_StartAddr = w[next].addr;
-               if (DMAByte(&value))
-               {
-                  const uint16_t a = DMA_StartAddr;
-                  if ((a & 0x1F) == 0x18)
-                  {
-                     if (ChipBase[1] && (a & 0xFFE0) == ChipBase[1]) LastVolume[1] = value;
-                     else if (ChipBase[2] && (a & 0xFFE0) == ChipBase[2]) LastVolume[2] = value;
-                     else if ((a & 0xFC00) == 0xD400) LastVolume[0] = value;   // $D418 or a mirror of it
-                  }
-                  next++;
-               }
-               else slip++;
-            }
-            else freeCycle();
-            while (!GP6_Phi2(ReadGPIO6));  // through phi2 rising
+            runDisplay();
+            release();
+            return true;
          }
-         Calls = Calls + 1;
-         Writes = Writes + c.count;
-         BaWaits = BaWaits + slip;
-         NextCall++;
-         aim();
-         more = HaveNext && !HoldOff && !CallsOff && (int32_t)(NextDue - ARM_DWT_CYCCNT) < (int32_t)LeadArm;
-         if (more)
-         {
-            const uint32_t span = Ring[Head].frame->calls[NextCall].span;
-            const uint32_t ends = NextDue + (uint32_t)(((uint64_t)span * ArmPerCycleQ16) >> 16);
-            more = (int32_t)(ends - heldAt) < (int32_t)ChainArm;
-         }
-         if (more) Chained = Chained + 1;
+         takeUpCall(true);
       }
-      while (GP6_Phi2(ReadGPIO6));
-      SetDMADeassert;
-      DMA_State = DMA_S_DisableReady;
-      WakeArm = ARM_DWT_CYCCNT;   // what the hold changed is decided on from the next cycle
-      Holding = false;
+      callCycles();
       return true;
    }
 
@@ -559,7 +621,8 @@ namespace SidPlayer
       const uint32_t realHz = realNtsc ? 1022727 : 985248, perLine = realNtsc ? 65 : 63;
       LinesPerFrame = realNtsc ? 263 : 312;
       ArmPerLine = (uint32_t)((uint64_t)F_CPU_ACTUAL * perLine / realHz);
-      BusPerArmQ32 = (uint32_t)(((uint64_t)realHz << 32) / F_CPU_ACTUAL);
+      HoldTiming.busPerArmQ32 = (uint32_t)(((uint64_t)realHz << 32) / F_CPU_ACTUAL);
+      HoldTiming.halfArm = F_CPU_ACTUAL / realHz / 2;
       EdgeGapArm = (uint32_t)((uint64_t)F_CPU_ACTUAL * 3 / (2 * realHz));
       ArmPerFrame = ArmPerLine * LinesPerFrame;
       DispHoldArm = (uint32_t)((uint64_t)F_CPU_ACTUAL * DispHoldCycles / realHz);
@@ -578,7 +641,7 @@ namespace SidPlayer
       DispPending = RasterKnown = false;
       DispCount = DispIndex = DispOffset = 0;
       DispBytes = DispHolds = RasterReads = 0;
-      FramesDone = Calls = Writes = BaWaits = LateCalls = Chained = 0;
+      FramesDone = Calls = Writes = BaWaits = LateCalls = Chained = LateWrites = 0;
       MinSlackArm = INT32_MAX;
       fBusSnoop = snoop;
       asm volatile("" ::: "memory");   // fBusSnoop is not volatile: keep the store

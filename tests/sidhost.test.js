@@ -1285,6 +1285,16 @@ test('the phase lock starts each call on the real cycle the emulated beam was on
   assert.match(ran.stdout, /^PASS: lock/);
 });
 
+test('a held call lands each write where the whole-hold loop would, and in time unless an interrupt comes late', { skip }, () => {
+  const exe = path.join(dir, 'hold');
+  const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,
+    path.join(import.meta.dirname, 'hold_test.cpp')], { encoding: 'utf8' });
+  assert.equal(built.status, 0, built.stderr);
+  const ran = spawnSync(exe, { encoding: 'utf8' });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^PASS: hold$/m);
+});
+
 test('the spectrum puts each tone in its band at its level, through the filter and volume', { skip }, () => {
   const exe = path.join(dir, 'spectrum');
   const built = spawnSync('c++', ['-std=gnu++17', '-O2', '-Wall', '-Wextra', '-I', HOST_DIR, '-o', exe,

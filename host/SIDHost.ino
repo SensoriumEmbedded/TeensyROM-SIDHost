@@ -869,9 +869,10 @@ static FLASHMEM void ShowPlayStats()
    else snprintf(line + n, cap - n, " no lock");
    Canvas.line(16, line, 7);
    n = AddCount(line, cap, 0, "Late ", SidPlayer::LateCalls);
+   n = AddCount(line, cap, n, "/", SidPlayer::LateWrites);
    n = AddCount(line, cap, n, " lead ", (uint32_t)(lead < 0 ? -lead : lead), lead < 0);
-   AddCount(line, cap, n, " overflows ", Overflows);
-   Canvas.line(17, line, Overflows ? 10 : 7);
+   AddCount(line, cap, n, " ovf ", Overflows);
+   Canvas.line(17, line, Overflows || SidPlayer::LateWrites ? 10 : 7);
    n = AddCount(line, cap, 0, "Screen ", SidPlayer::DispBytes);
    n = AddCount(line, cap, n, " holds ", SidPlayer::DispHolds);
    if (SidPlayer::MissedWakes) AddCount(line, cap, n, " missed ", SidPlayer::MissedWakes);
